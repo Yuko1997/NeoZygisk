@@ -2,7 +2,6 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
-#include <elf.h>
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
@@ -86,6 +85,127 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
     free(line);
     return info;
 }
+
+namespace {
+
+constexpr const char *kBootIdPath = "/proc/sys/kernel/random/boot_id";
+constexpr const char *kPendingRebootName = "pending-reboot";
+
+std::string pending_reboot_path() { return zygiskd::GetTmpPath() + "/" + kPendingRebootName; }
+
+std::string read_text_file(const char *path, size_t limit = 512) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd == -1) return {};
+    std::string result(limit, '\0');
+    ssize_t bytes;
+    do {
+        bytes = read(fd, result.data(), result.size());
+    } while (bytes == -1 && errno == EINTR);
+    close(fd);
+    if (bytes <= 0) return {};
+    result.resize(static_cast<size_t>(bytes));
+    while (!result.empty() &&
+           (result.back() == '\n' || result.back() == '\r' || result.back() == ' ')) {
+        result.pop_back();
+    }
+    return result;
+}
+
+std::string current_boot_id() { return read_text_file(kBootIdPath, 128); }
+
+}  // namespace
+
+pending_reboot_status read_pending_reboot() {
+    const std::string path = pending_reboot_path();
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        if (errno == ENOENT) return {};
+        return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker is unreadable"};
+    }
+
+    char buffer[512] = {};
+    ssize_t bytes;
+    do {
+        bytes = read(fd, buffer, sizeof(buffer) - 1);
+    } while (bytes == -1 && errno == EINTR);
+    close(fd);
+    if (bytes < 0) {
+        return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker is unreadable"};
+    }
+    const std::string content(buffer, static_cast<size_t>(bytes));
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= content.size()) {
+        const size_t end = content.find('\n', start);
+        const std::string line =
+                content.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        lines.push_back(line);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    if (lines.size() < 3 || lines[0] != "v1") {
+        return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker is invalid"};
+    }
+
+    const std::string boot_id = current_boot_id();
+    if (boot_id.empty()) {
+        return {pending_reboot_state::REBOOT_REQUIRED, "the current boot ID is unreadable"};
+    }
+    if (lines[1] != boot_id) return {pending_reboot_state::STALE, {}};
+
+    std::string reason = lines.size() > 3 ? lines[3] : "";
+    if (lines[2] == "restart-pending") {
+        return {pending_reboot_state::RESTART_PENDING,
+                reason.empty() ? "waiting for zygote restart" : reason};
+    }
+    if (lines[2] == "reboot-required") {
+        return {pending_reboot_state::REBOOT_REQUIRED,
+                reason.empty() ? "zygote restart failed" : reason};
+    }
+    return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker has an unknown state"};
+}
+
+bool write_pending_reboot(pending_reboot_state state, const char *reason) {
+    if (state != pending_reboot_state::RESTART_PENDING &&
+        state != pending_reboot_state::REBOOT_REQUIRED) {
+        LOGE("refusing to write a resolved hot install state");
+        return false;
+    }
+    const std::string boot_id = current_boot_id();
+    if (boot_id.empty()) {
+        LOGE("cannot read the boot ID for the hot install marker");
+        return false;
+    }
+
+    std::string why = reason != nullptr ? reason : "";
+    for (char &ch : why) {
+        if (ch == '\n' || ch == '\r') ch = ' ';
+    }
+    const std::string marker = "v1\n" + boot_id + "\n" +
+                               (state == pending_reboot_state::REBOOT_REQUIRED
+                                        ? "reboot-required\n"
+                                        : "restart-pending\n") +
+                               why + "\n";
+    const std::string path = pending_reboot_path();
+    const std::string temp = path + ".tmp." + std::to_string(getpid());
+    const int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd == -1) {
+        PLOGE("write hot install marker");
+        return false;
+    }
+    const ssize_t bytes = write(fd, marker.data(), marker.size());
+    const bool synced = fsync(fd) == 0;
+    close(fd);
+    if (bytes != static_cast<ssize_t>(marker.size()) || !synced ||
+        rename(temp.c_str(), path.c_str()) == -1) {
+        unlink(temp.c_str());
+        LOGE("could not write the complete hot install marker");
+        return false;
+    }
+    return true;
+}
+
+void clear_pending_reboot() { unlink(pending_reboot_path().c_str()); }
 
 /**
  * @brief Writes data to another process's memory using process_vm_writev.
@@ -366,55 +486,31 @@ uintptr_t scan_syscall_gadget(int pid, const MapInfo &map) {
 
 /// Finds a usable syscall instruction in the target.
 ///
-/// The instruction has to live in an executable segment: the byte pattern also
-/// occurs in the headers of an ELF image, and jumping into those would let the
-/// target execute random data. The program headers of the mapped image are read
-/// from the target itself, so the search covers the code of the vDSO and of the
-/// C library.
+/// An exact syscall opcode in an executable mapping is enough: execution stops
+/// in the kernel at the syscall entry before the instruction after it can run.
+/// Prefer the vDSO, then search other executable mappings without depending on
+/// the ELF class or on the header being mapped in the same segment.
 uintptr_t find_syscall_gadget(int pid, const std::vector<MapInfo> &info) {
     for (const auto &map : info) {
         if ((map.perms & PROT_EXEC) == 0) continue;
         if (map.end <= map.start) continue;
-        if (map.path.find("[vdso]") != std::string::npos) {
-            const uintptr_t found = scan_syscall_gadget(pid, map);
-            if (found != 0) {
-                LOGV("find_syscall_gadget: pid=%d vdso=0x%" PRIxPTR, pid, found);
-                return found;
-            }
+        if (map.path.find("[vdso]") == std::string::npos) continue;
+        const uintptr_t found = scan_syscall_gadget(pid, map);
+        if (found != 0) {
+            LOGV("find_syscall_gadget: pid=%d vdso=0x%" PRIxPTR, pid, found);
+            return found;
         }
+    }
 
-        Elf64_Ehdr header {};
-        if (read_proc(pid, map.start, &header, sizeof(header)) != (ssize_t) sizeof(header)) continue;
-        if (memcmp(header.e_ident, ELFMAG, SELFMAG) != 0) continue;
-        if (header.e_phnum == 0 || header.e_phentsize != sizeof(Elf64_Phdr)) continue;
-        if (header.e_phoff == 0 || header.e_phoff > map.end - map.start) continue;
-
-        std::vector<Elf64_Phdr> headers(header.e_phnum);
-        const size_t table_size = headers.size() * sizeof(Elf64_Phdr);
-        const uintptr_t map_size = map.end - map.start;
-        if (table_size > map_size || header.e_phoff > map_size - table_size) continue;
-        if (read_proc(pid, map.start + header.e_phoff, headers.data(), table_size) !=
-            (ssize_t) table_size) {
-            continue;
-        }
-
-        for (const auto &phdr : headers) {
-            if (phdr.p_type != PT_LOAD || (phdr.p_flags & PF_X) == 0) continue;
-            if (phdr.p_memsz == 0 || phdr.p_vaddr > map.end - map.start) continue;
-            const uintptr_t start = map.start + phdr.p_vaddr;
-            const uintptr_t end =
-                    std::min(start + static_cast<uintptr_t>(phdr.p_memsz), map.end);
-            if (end <= start) continue;
-
-            MapInfo segment = map;
-            segment.start = start;
-            segment.end = end;
-            const uintptr_t found = scan_syscall_gadget(pid, segment);
-            if (found != 0) {
-                LOGV("find_syscall_gadget: pid=%d map=%s addr=0x%" PRIxPTR, pid,
-                     map.path.c_str(), found);
-                return found;
-            }
+    for (const auto &map : info) {
+        if ((map.perms & PROT_EXEC) == 0) continue;
+        if (map.end <= map.start) continue;
+        if (map.path.find("[vdso]") != std::string::npos) continue;
+        const uintptr_t found = scan_syscall_gadget(pid, map);
+        if (found != 0) {
+            LOGV("find_syscall_gadget: pid=%d map=%s addr=0x%" PRIxPTR, pid,
+                 map.path.c_str(), found);
+            return found;
         }
     }
     return 0;

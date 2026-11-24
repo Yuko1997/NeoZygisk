@@ -610,6 +610,7 @@ coverage failure 或真实 mount exposure，且不能通过发布门禁。
 
 - gadget 扫描失败；
 - remote unshare 返回非 0；
+- remote unshare 已完成但退出停点结果丢失；
 - namespace inode 未变化；
 - 寄存器恢复失败；
 - helper `setns` 失败；

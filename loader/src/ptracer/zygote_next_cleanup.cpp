@@ -21,7 +21,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -49,6 +48,7 @@ enum cleanup_stage {
     STAGE_HOLD_BEFORE_DETACH = 14,
     STAGE_ROLLBACK_FAILURE = 15,
     STAGE_HELPER_HANG = 16,
+    STAGE_LOST_SYSCALL_COMPLETION = 17,
 };
 
 int requested_failure_stage() {
@@ -253,71 +253,25 @@ struct removal_result {
 /// so the topmost record of every target is resolved from the parent relation
 /// before anything is unmounted. A target whose topmost record is not part of
 /// the approved removal set is left alone and fails the cleanup: the marker
-/// underneath it cannot be reached without deleting an unrelated mount.
+/// underneath it cannot be reached without deleting an unrelated mount. The
+/// target is stopped and the tree is already private, so the baseline cannot
+/// gain mounts while this one-pass removal runs.
 removal_result remove_marker_subtrees(const std::vector<mount_info> &baseline,
                                       const neozygisk::zygote_next_mount_plan &plan) {
     removal_result result;
 
-    std::set<unsigned int> removal_ids;
-    for (const size_t index : plan.removal) removal_ids.insert(baseline[index].id);
+    const auto validation = neozygisk::validate_zygote_next_removal_roots(baseline, plan);
+    if (!validation.ok) {
+        result.error = validation.error;
+        return result;
+    }
 
     std::vector<size_t> order = plan.removal;
     std::stable_sort(order.begin(), order.end(),
                      [&plan](size_t a, size_t b) { return plan.depth[a] > plan.depth[b]; });
 
-    size_t previous_pending = removal_ids.size() + 1;
-    for (;;) {
-        const auto scan = scan_mount_info("self");
-        if (!scan.clean()) {
-            result.error = "the mount view became unreadable during the cleanup";
-            return result;
-        }
-
-        std::map<unsigned int, size_t> present;
-        for (size_t i = 0; i < scan.records.size(); i++) present.emplace(scan.records[i].id, i);
-
-        size_t pending = 0;
-        size_t chosen = 0;
-        bool found = false;
-        for (const size_t index : order) {
-            if (removal_ids.count(baseline[index].id) == 0) continue;
-            if (present.count(baseline[index].id) == 0) continue;
-            pending += 1;
-            if (!found) {
-                chosen = index;
-                found = true;
-            }
-        }
-        if (!found) break;
-
-        if (pending >= previous_pending) {
-            result.error = "the cleanup stopped making progress";
-            return result;
-        }
-        previous_pending = pending;
-
-        const std::string &target = baseline[chosen].target;
-
-        // The topmost record of a mount point is the one that no other record
-        // of the same mount point lists as its parent.
-        std::set<unsigned int> referenced;
-        for (const auto &record : scan.records) referenced.insert(record.parent);
-        size_t top = scan.records.size();
-        for (size_t i = 0; i < scan.records.size(); i++) {
-            if (scan.records[i].target != target) continue;
-            if (referenced.count(scan.records[i].id) != 0) continue;
-            top = i;
-            break;
-        }
-        if (top == scan.records.size()) {
-            result.error = "the mount point of a root managed record vanished";
-            return result;
-        }
-        if (removal_ids.count(scan.records[top].id) == 0) {
-            result.error = "a root managed record is covered by an unrelated mount";
-            return result;
-        }
-
+    for (const size_t index : order) {
+        const std::string &target = baseline[index].target;
         if (umount2(target.c_str(), 0) != 0) {
             const int error = errno;
             if (error == EBUSY) {
@@ -656,22 +610,43 @@ void terminate_native_zygote(pid_t pid) {
     kill(pid, SIGKILL);
 }
 
-native_zygote_cleanup_result recover_failed_native_session(
-        pid_t pid, const ns_identity &original, int target_original_fd, bool namespace_changed,
-        bool registers_safe) {
-    if (!registers_safe || read_process_state(pid) != 't' || !registers_reachable(pid)) {
+struct native_cleanup_session {
+    pid_t pid = -1;
+    ns_identity original;
+    ns_identity private_ns;
+    int target_original_fd = -1;
+    uintptr_t syscall_addr = 0;
+    bool registers_safe = true;
+};
+
+native_zygote_cleanup_result recover_failed_native_session(native_cleanup_session &session) {
+    const pid_t pid = session.pid;
+    if (!session.registers_safe || read_process_state(pid) != 't' ||
+        !registers_reachable(pid)) {
         LOGE("native zygote: the failed session cannot be recovered safely");
         terminate_native_zygote(pid);
         return native_zygote_cleanup_result::TERMINATED;
     }
 
-    const auto maps = MapInfo::Scan(std::to_string(pid));
-    const uintptr_t syscall_addr = find_syscall_gadget(pid, maps);
-    if (syscall_addr == 0) {
-        LOGE("native zygote: no syscall gadget is available for rollback");
+    if (session.syscall_addr == 0) {
+        const auto maps = MapInfo::Scan(std::to_string(pid));
+        session.syscall_addr = find_syscall_gadget(pid, maps);
+        if (session.syscall_addr == 0) {
+            LOGE("native zygote: no syscall gadget is available for rollback");
+            terminate_native_zygote(pid);
+            return native_zygote_cleanup_result::TERMINATED;
+        }
+    }
+
+    // remote_syscall() cannot prove that a timed-out unshare did not happen.
+    // The target's namespace identity can, and reading it is safe while stopped.
+    const ns_identity current = read_mount_ns_identity(pid);
+    if (!current.valid) {
+        LOGE("native zygote: the failed session namespace cannot be identified");
         terminate_native_zygote(pid);
         return native_zygote_cleanup_result::TERMINATED;
     }
+    const bool namespace_changed = !current.same_as(session.original);
 
     if (namespace_changed && injected_failure(STAGE_ROLLBACK_FAILURE)) {
         LOGE("native zygote: injected namespace rollback failure");
@@ -680,18 +655,20 @@ native_zygote_cleanup_result recover_failed_native_session(
     }
 
     if (namespace_changed &&
-        (target_original_fd < 0 ||
-         !restore_target_original_namespace(pid, syscall_addr, target_original_fd, original))) {
+        (session.target_original_fd < 0 ||
+         !restore_target_original_namespace(pid, session.syscall_addr,
+                                            session.target_original_fd, session.original))) {
         LOGE("native zygote: namespace rollback failed; terminating PID %d", pid);
         terminate_native_zygote(pid);
         return native_zygote_cleanup_result::TERMINATED;
     }
 
-    if (!close_target_fd(pid, syscall_addr, target_original_fd)) {
+    if (!close_target_fd(pid, session.syscall_addr, session.target_original_fd)) {
         LOGE("native zygote: could not close the rollback namespace fd; terminating PID %d", pid);
         terminate_native_zygote(pid);
         return native_zygote_cleanup_result::TERMINATED;
     }
+    session.target_original_fd = -1;
 
     if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1) {
         PLOGE("native zygote: detach after rollback");
@@ -705,25 +682,22 @@ native_zygote_cleanup_result recover_failed_native_session(
         return native_zygote_cleanup_result::TERMINATED;
     }
 
-    LOGW("native zygote: PID %d resumed in its original namespace after cleanup failure", pid);
+    LOGW("native zygote: PID %d resumed after cleanup failure (%s namespace)", pid,
+         namespace_changed ? "restored original" : "unchanged original");
     return native_zygote_cleanup_result::FALLBACK_TO_ORIGINAL_NAMESPACE;
 }
 
 /// Moves the target into a new mount namespace of its own and proves that the
 /// namespace really changed.
-bool unshare_target_namespace(pid_t pid, const ns_identity &before, ns_identity *after,
-                              int *target_original_fd, bool *namespace_changed,
-                              bool *registers_safe) {
-    *target_original_fd = -1;
-    *namespace_changed = false;
-    *registers_safe = true;
+bool unshare_target_namespace(native_cleanup_session &session) {
+    const pid_t pid = session.pid;
     if (injected_failure(STAGE_GADGET)) {
         LOGE("native zygote: injected syscall gadget failure");
         return false;
     }
     const auto maps = MapInfo::Scan(std::to_string(pid));
-    const uintptr_t syscall_addr = find_syscall_gadget(pid, maps);
-    if (syscall_addr == 0) {
+    session.syscall_addr = find_syscall_gadget(pid, maps);
+    if (session.syscall_addr == 0) {
         LOGE("native zygote: no syscall gadget found for PID %d", pid);
         return false;
     }
@@ -731,32 +705,33 @@ bool unshare_target_namespace(pid_t pid, const ns_identity &before, ns_identity 
     struct user_regs_struct backup {};
     if (!get_regs(pid, backup)) {
         LOGE("native zygote: cannot read the registers of PID %d", pid);
-        *registers_safe = false;
+        session.registers_safe = false;
         return false;
     }
 
-    if (!open_target_original_namespace(pid, syscall_addr, target_original_fd)) {
-        *registers_safe = registers_reachable(pid);
+    if (!open_target_original_namespace(pid, session.syscall_addr, &session.target_original_fd)) {
+        session.registers_safe = registers_reachable(pid);
         return false;
     }
 
     struct user_regs_struct regs = backup;
 
     uintptr_t result = 0;
-    const bool called =
-            remote_syscall(pid, regs, __NR_unshare, {CLONE_NEWNS}, syscall_addr, &result);
-    const bool restored = set_regs(pid, backup);
-    if (restored && called && static_cast<long>(result) == 0) {
-        *namespace_changed = true;
+    bool called = remote_syscall(pid, regs, __NR_unshare, {CLONE_NEWNS}, session.syscall_addr,
+                                 &result);
+    if (called && injected_failure(STAGE_LOST_SYSCALL_COMPLETION)) {
+        LOGE("native zygote: injected loss of the completed unshare result");
+        called = false;
     }
+    const bool restored = set_regs(pid, backup);
     if (!called) {
         LOGE("native zygote: the remote unshare did not run to completion");
-        *registers_safe = restored;
+        session.registers_safe = restored;
         return false;
     }
     if (!restored) {
         LOGE("native zygote: the registers of PID %d could not be restored", pid);
-        *registers_safe = false;
+        session.registers_safe = false;
         return false;
     }
     if (injected_failure(STAGE_RESTORE_REGS)) {
@@ -777,14 +752,12 @@ bool unshare_target_namespace(pid_t pid, const ns_identity &before, ns_identity 
         LOGE("native zygote: the mount namespace of PID %d cannot be read", pid);
         return false;
     }
-    if (injected_failure(STAGE_NS_IDENTITY) || current.same_as(before)) {
+    if (injected_failure(STAGE_NS_IDENTITY) || current.same_as(session.original)) {
         LOGE("native zygote: the mount namespace of PID %d did not change", pid);
-        *namespace_changed = !current.same_as(before);
         return false;
     }
 
-    *after = current;
-    *namespace_changed = true;
+    session.private_ns = current;
     return true;
 }
 
@@ -800,29 +773,25 @@ native_zygote_cleanup_result run_native_zygote_cleanup_session(pid_t pid) {
         return native_zygote_cleanup_result::TERMINATED;
     }
 
-    const ns_identity original = read_mount_ns_identity(pid);
-    if (!original.valid) {
+    native_cleanup_session session;
+    session.pid = pid;
+    session.original = read_mount_ns_identity(pid);
+    if (!session.original.valid) {
         LOGE("native zygote: the mount namespace of PID %d cannot be read", pid);
         terminate_native_zygote(pid);
         return native_zygote_cleanup_result::TERMINATED;
     }
 
-    int target_original_fd = -1;
-    bool namespace_changed = false;
-    bool registers_safe = true;
     auto fail_session = [&](const char *reason) {
         LOGE("native zygote: %s", reason);
-        return recover_failed_native_session(pid, original, target_original_fd, namespace_changed,
-                                             registers_safe);
+        return recover_failed_native_session(session);
     };
 
     if (!consume_exec_syscall_exit(pid)) {
         return fail_session("cleanup could not consume the exec syscall exit");
     }
 
-    ns_identity after;
-    if (!unshare_target_namespace(pid, original, &after, &target_original_fd, &namespace_changed,
-                                  &registers_safe)) {
+    if (!unshare_target_namespace(session)) {
         return fail_session("cleanup could not enter a verified private namespace");
     }
 
@@ -834,7 +803,7 @@ native_zygote_cleanup_result run_native_zygote_cleanup_session(pid_t pid) {
     }
     {
         struct stat ns_stat {};
-        if (fstat(ns_fd, &ns_stat) != 0 || ns_stat.st_ino != after.ino) {
+        if (fstat(ns_fd, &ns_stat) != 0 || ns_stat.st_ino != session.private_ns.ino) {
             LOGE("native zygote: the namespace handle does not match the new namespace");
             close(ns_fd);
             return fail_session("cleanup helper namespace fd did not match the target");
@@ -856,7 +825,7 @@ native_zygote_cleanup_result run_native_zygote_cleanup_session(pid_t pid) {
     // Independent verification: the tracer reads the target's mount view
     // itself instead of trusting the helper's report.
     const ns_identity current = read_mount_ns_identity(pid);
-    if (!current.valid || !current.same_as(after)) {
+    if (!current.valid || !current.same_as(session.private_ns)) {
         LOGE("native zygote: the mount namespace of PID %d changed during the cleanup", pid);
         return fail_session("the target namespace changed during cleanup");
     }
@@ -877,13 +846,11 @@ native_zygote_cleanup_result run_native_zygote_cleanup_session(pid_t pid) {
         for (;;) sleep(1);
     }
 
-    const auto target_maps = MapInfo::Scan(std::to_string(pid));
-    const uintptr_t syscall_addr = find_syscall_gadget(pid, target_maps);
-    if (syscall_addr == 0 ||
-        !close_target_fd(pid, syscall_addr, target_original_fd)) {
+    if (session.syscall_addr == 0 ||
+        !close_target_fd(pid, session.syscall_addr, session.target_original_fd)) {
         return fail_session("the original namespace fd could not be closed before release");
     }
-    target_original_fd = -1;
+    session.target_original_fd = -1;
 
     // The target is still at the original exec-event stop. Delivering SIGCONT
     // would fabricate a group-stop transition that no longer exists.

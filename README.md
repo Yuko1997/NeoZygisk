@@ -75,8 +75,9 @@ zygote. The restart recreates running applications, but it does not reboot the d
 take effect immediately.
 
 A fresh install, a monitor from the legacy `/data/adb/neozygisk` directory, an older `ksud`, or a failed handoff
-falls back to `Reboot required`. If the handoff starts but cannot finish, `status --raw` reports `pending_reboot`
-until a successful monitor start clears it.
+falls back to `Reboot required`. A handoff in progress is recorded for the current boot as
+`pending_reboot` with state `zygote restart pending`; it becomes `reboot required` if the detached
+`stop`/`start` worker fails.
 
 ## WebUI
 
@@ -86,8 +87,9 @@ Status is read through the tracer from the monitor-owned `/data/system/neozygisk
 the WebUI does not depend on the shell being able to read that directory directly. Module metadata
 and daemon display text remain in the human-readable `module.prop` view.
 
-If a hot install cannot make the new monitor live, `status --raw` reports `pending_reboot` until
-a successful monitor start clears it.
+The hot-install marker is cleared only after the restarted `system_server` reaches the new injector,
+which proves the new monitor, daemon and zygote are working together. A marker from an earlier boot
+is stale and is ignored.
 
 A successful hot install restarts zygote (not a full reboot) so the new monitor's daemon and
 injector take effect immediately.
@@ -105,7 +107,8 @@ zygote_next: cleaned
 
 The `daemon64` line is the important one. A state with only `monitor: tracing` means the monitor
 is armed but the running zygote has not been replaced yet, so no `zygiskd` daemon is serving new
-processes. Reboot, or reinstall a build that restarts zygote after a hot install.
+processes. If the hot-install restart has already failed, reboot to let the new version start with
+the next zygote.
 
 Also check:
 
@@ -114,8 +117,8 @@ ps -A | grep -E 'zygisk-ptrace64|zygiskd'
 logcat -d | grep -E 'Failed to receive client FD|system service is not ready'
 ```
 
-If `status --raw` contains `pending_reboot`, the last hot install did not finish; reboot to
-activate the installed version.
+If `status --raw` contains `pending_reboot`, wait for the zygote restart while it says
+`zygote restart pending`. If it says `reboot required`, reboot to activate the installed version.
 
 ## Build
 

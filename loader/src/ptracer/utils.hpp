@@ -170,3 +170,25 @@ std::vector<pid_t> find_zygotes();
 /// itself rather than from monitor state a previous instance would not have shared. It says
 /// nothing about hooks: only the daemon's heartbeat does.
 bool has_library_mapped(pid_t pid, std::string_view suffix);
+
+enum class pending_reboot_state {
+    ABSENT,
+    RESTART_PENDING,
+    REBOOT_REQUIRED,
+    STALE,
+};
+
+struct pending_reboot_status {
+    pending_reboot_state state = pending_reboot_state::ABSENT;
+    std::string reason;
+};
+
+/// Reads the hot-install marker and resolves it against the current boot.
+pending_reboot_status read_pending_reboot();
+
+/// Writes the marker for this boot. A pending restart becomes a required reboot
+/// when the detached restart worker records a failed stop or start.
+bool write_pending_reboot(pending_reboot_state state, const char *reason);
+
+/// Removes the marker once system_server proves the new injection path works.
+void clear_pending_reboot();

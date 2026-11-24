@@ -25,6 +25,16 @@ struct zygote_next_mount_plan {
 /// Builds the marker subtree plan used by the cleanup helper.
 zygote_next_mount_plan build_zygote_next_mount_plan(const std::vector<mount_info> &records);
 
+struct zygote_next_removal_validation {
+    bool ok = false;
+    const char *error = "";
+};
+
+/// Proves that every target touched by the removal plan exposes an approved
+/// topmost mount, so path-based umount2 cannot remove an unrelated overmount.
+zygote_next_removal_validation validate_zygote_next_removal_roots(
+        const std::vector<mount_info> &records, const zygote_next_mount_plan &plan);
+
 /// Returns true when a mountinfo option list contains an exact token prefix such
 /// as "shared:" or "master:".
 bool mount_options_have_prefix(const std::string &options, const char *prefix);

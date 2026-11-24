@@ -376,9 +376,11 @@ void AppMonitor::run() {
         return;
     }
     event_loop_.RegisterHandler(socket_handler_, EPOLLIN | EPOLLET);
-    // Both init and the control socket are ours now: the module in the work directory is
-    // serving the system, so a previous failed hot install no longer needs the marker.
-    unlink((zygiskd::GetTmpPath() + "/pending-reboot").c_str());
+    // A marker from an earlier boot is stale. A marker from this boot stays
+    // until system_server proves the restarted injection path is working.
+    if (read_pending_reboot().state == pending_reboot_state::STALE) {
+        clear_pending_reboot();
+    }
     event_loop_.Loop();
 }
 
@@ -574,6 +576,8 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
             break;
         case SYSTEM_SERVER_STARTED:
             LOGV("system server started, module.prop updated");
+            clear_pending_reboot();
+            monitor_.update_status();
             break;
         default:
             LOGW("SocketHandler: ignoring unknown command %d", full_msg.cmd);

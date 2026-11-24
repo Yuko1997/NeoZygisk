@@ -61,6 +61,7 @@ const I18N = {
     reloaded: "Reloaded",
     load_failed: "Failed to read module status",
     bridge_missing: "No supported WebUI bridge detected",
+    restart_pending_hint: "Hot install restart is in progress; waiting for system_server.",
     reboot_required_hint: "The last hot install did not finish; reboot to activate the new version.",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk reads the root manager's per-app unmount policy. Set App Profile or Configure DenyList on the apps that must not see root or module mounts.",
@@ -103,6 +104,7 @@ const I18N = {
     reloaded: "已重新整理",
     load_failed: "讀取模組狀態失敗",
     bridge_missing: "找不到支援的 WebUI bridge",
+    restart_pending_hint: "熱更新重啟進行中，正在等待 system_server。",
     reboot_required_hint: "上次熱更新未完成，請重新開機以啟用新版本。",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 讀取 Root 管理器的按應用卸載策略。請在 App Profile 或 DenyList 設定不應看到 Root/模組掛載的應用。",
@@ -145,6 +147,7 @@ const I18N = {
     reloaded: "已刷新",
     load_failed: "读取模块状态失败",
     bridge_missing: "找不到支持的 WebUI bridge",
+    restart_pending_hint: "热更新重启进行中，正在等待 system_server。",
     reboot_required_hint: "上次热更新未完成，请重启以启用新版本。",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 读取 Root 管理器的按应用卸载策略。请在 App Profile 或 DenyList 中配置不应看到 Root/模块挂载的应用。",
@@ -364,6 +367,7 @@ function normalizeStatus(raw) {
   if (!value) return "unknown";
   if (value.includes("not injected")) return "not_injected";
   if (value.includes("needs restart")) return "unclean";
+  if (value.includes("restart pending")) return "unclean";
   if (value.includes("reboot required")) return "unclean";
   if (value.includes("cleanup failed") || value.includes("fallback") || value.includes("restarting")) {
     return "unclean";
@@ -412,7 +416,10 @@ function renderHero(tone) {
   $("hero").className = `hero ${classes[tone]}`;
   $("hero-title").textContent = t(`status_${tone}`);
   const pendingReboot = snapshot && snapshot.status && snapshot.status.pending_reboot;
-  $("hero-sub").textContent = pendingReboot ? t("reboot_required_hint") : t(`status_${tone}_hint`);
+  const pendingHint = String(pendingReboot || "").toLowerCase().includes("restart pending")
+    ? "restart_pending_hint"
+    : "reboot_required_hint";
+  $("hero-sub").textContent = pendingReboot ? t(pendingHint) : t(`status_${tone}_hint`);
 }
 
 function normalizeRootName(name) {

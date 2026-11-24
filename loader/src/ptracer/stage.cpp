@@ -441,8 +441,11 @@ int run_wait(const char *path, const char *name) {
         _exit(1);
     }
     int status = 0;
-    waitpid(pid, &status, __WALL);
-    return status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, __WALL);
+    } while (waited == -1 && errno == EINTR);
+    return waited == pid ? status : -1;
 }
 
 /// Detached from our session and stdio because the monitor outlives the stage: a manager
@@ -501,18 +504,47 @@ bool stop_monitor() {
 /// then waits for the verdict. Idempotent, and a no-op when no zygote is running.
 RearmResult arm(bool ignore_disable) { return send_rearm_command(ignore_disable); }
 
+bool command_succeeded(int status) {
+    return status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 /// Our workaround for a zygote we cannot fix in place: the unhook path runs on a forked
 /// child's main thread, where a fork landing on a half-restored JNI table crash-loops, and
-/// we neither unload nor re-enter a library that is already mapped. Detached, so a framework
-/// going down spares the caller.
-void restart_zygote() {
-    if (fork_dont_care() == 0) {
-        detach_stdio();
-        run_wait("/system/bin/stop", "stop");
-        execl("/system/bin/start", "start", nullptr);
-        PLOGE("exec /system/bin/start");
-        _exit(1);
+/// we neither unload nor re-enter a library that is already mapped. The worker is detached
+/// from the stage and records failures in the persistent marker, since a framework shutdown
+/// may also take down the process that requested this restart.
+bool restart_zygote(bool wait_for_system_server) {
+    if (!write_pending_reboot(pending_reboot_state::RESTART_PENDING,
+                              "waiting for zygote restart")) {
+        return false;
     }
+
+    const pid_t worker = fork();
+    if (worker == -1) {
+        PLOGE("fork zygote restart worker");
+        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
+                             "could not start the zygote restart worker");
+        return false;
+    }
+    if (worker == 0) {
+        detach_stdio();
+        if (!command_succeeded(run_wait("/system/bin/stop", "stop"))) {
+            write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED, "zygote stop failed");
+            _exit(1);
+        }
+
+        bool started = false;
+        for (int attempt = 0; attempt < 2 && !started; attempt++) {
+            started = command_succeeded(run_wait("/system/bin/start", "start"));
+        }
+        if (!started) {
+            write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED, "zygote start failed");
+            _exit(1);
+        }
+        if (!wait_for_system_server) clear_pending_reboot();
+        _exit(0);
+    }
+    return true;
 }
 
 /// Runs one stage script for every Zygisk module, waiting for each unless async, which is
@@ -560,34 +592,6 @@ void fan_out(const char *script, bool async, bool ignore_disable) {
 }
 
 // --- The stages ---------------------------------------------------------------------------
-
-constexpr const char *kPendingRebootName = "pending-reboot";
-
-std::string pending_reboot_path() {
-    return zygiskd::GetTmpPath() + "/" + kPendingRebootName;
-}
-
-bool pending_reboot_exists() { return access(pending_reboot_path().c_str(), F_OK) == 0; }
-
-/// A hot install that could not make the new code live leaves the old monitor running.
-/// KernelSU's installer does not turn the script's exit status into its final verdict, so
-/// record the pending reboot where the status commands can report it.
-void mark_pending_reboot(const char *reason) {
-    const int fd = open(pending_reboot_path().c_str(),
-                        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd == -1) {
-        PLOGE("write pending reboot marker");
-        return;
-    }
-    std::string text = reason != nullptr ? reason : "";
-    text += "\n";
-    if (write(fd, text.data(), text.size()) != static_cast<ssize_t>(text.size())) {
-        PLOGE("write pending reboot reason");
-    }
-    close(fd);
-}
-
-void clear_pending_reboot() { unlink(pending_reboot_path().c_str()); }
 
 /// Puts the injector where zygote can read it and starts the monitor, which seizes init and
 /// catches every zygote it forks from then on.
@@ -638,7 +642,11 @@ int arm_running_system(const StageOptions &options) {
         // goes instead, and everything it forked with it.
         WARN("a zygote carries our library without hooks, which only a restart clears");
         SAY("restarting zygote");
-        restart_zygote();
+        if (!restart_zygote(true)) {
+            write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
+                                 "could not schedule the required zygote restart");
+            return EXIT_FAILURE;
+        }
         return EXIT_SUCCESS;
     case RearmResult::Failed:
         ERR("the monitor did not arm NeoZygisk");
@@ -659,11 +667,8 @@ int service(const StageOptions &options) {
 
 /// ksud runs this after moving the new module directory over the live one, while the old
 /// monitor still traces init through binaries that are gone, and runs no other stage. The
-/// zygote in front of us carries the previous version of the injector, so it is replaced
-/// rather than injected into -- but only on a debug build, where whoever installed this is
-/// iterating on the injector and wants the new one in front of them. A release install arms
-/// the new monitor and stops there: restarting zygote takes every running app down with it,
-/// which is not what updating a module asked for, and an unannounced one reads as a crash.
+/// zygote in front of us carries the previous version of the injector and its daemon died
+/// with the old monitor, so it has to be replaced before the new module set can serve apps.
 int hot_install(const StageOptions &) {
     if (module_disabled()) {
         clear_pending_reboot();
@@ -671,17 +676,24 @@ int hot_install(const StageOptions &) {
         return EXIT_SUCCESS;
     }
 
+    if (!write_pending_reboot(pending_reboot_state::RESTART_PENDING, "preparing hot install")) {
+        ERR("cannot record the hot install state; leaving the running system untouched");
+        return EXIT_FAILURE;
+    }
+
     // Starting a second monitor while the old one still traces init leaves neither in
     // control: the new one cannot seize init and exits before it binds its socket.
     if (!stop_monitor()) {
-        mark_pending_reboot("the previous monitor still traces init");
+        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
+                             "the previous monitor still traces init");
         ERR("the previous monitor still traces init; reboot to finish this install");
         return EXIT_FAILURE;
     }
 
     SAY("starting the new monitor");
     if (!install()) {
-        mark_pending_reboot("the new monitor did not start");
+        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
+                             "the new monitor did not start");
         return EXIT_FAILURE;
     }
 
@@ -690,32 +702,41 @@ int hot_install(const StageOptions &) {
     // catch the zygote it replaces. Together with the wait above this is at most 20 seconds,
     // inside ksud's 30 second budget.
     if (!wait_for_monitor()) {
-        mark_pending_reboot("the new monitor did not take the control socket");
+        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
+                             "the new monitor did not take the control socket");
         ERR("the new monitor did not take the control socket, NeoZygisk will start on the "
             "next boot");
         return EXIT_FAILURE;
     }
-    clear_pending_reboot();
 
     // The old monitor's daemon was its child and died with it. The zygote running now still
     // carries the old injector and has no daemon left to answer it, so arming the new
     // monitor alone leaves every later fork without modules until the zygote restarts.
     // Restart it here for both build types; a full reboot is not needed, but apps are
     // recreated so the new injector and daemon take over together.
-    SAY("restarting zygote to load the new injector and daemon");
-    restart_zygote();
+    SAY("scheduling zygote restart; completion is reported after system_server starts");
+    if (!restart_zygote(true)) {
+        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
+                             "could not schedule the hot-install zygote restart");
+        return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
 }
 
 int disarm() {
     bool mapped = zygote_has_library();
-    stop_monitor();
+    if (!stop_monitor()) return EXIT_FAILURE;
     if (!mapped) {
+        clear_pending_reboot();
         SAY("no zygote carries our library, so there is nothing to drop");
         return EXIT_SUCCESS;
     }
     SAY("restarting zygote to drop the hooks it still carries");
-    restart_zygote();
+    if (!restart_zygote(false)) {
+        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
+                             "could not schedule the zygote restart that drops hooks");
+        return EXIT_FAILURE;
+    }
     return EXIT_SUCCESS;
 }
 
@@ -826,11 +847,18 @@ static int print_status_file(const char *name, bool header, bool pause) {
         fwrite(buf, 1, nread, stdout);
     }
     fclose(file);
-    if (pending_reboot_exists()) {
+    const pending_reboot_status pending = read_pending_reboot();
+    if (pending.state == pending_reboot_state::STALE) {
+        clear_pending_reboot();
+    } else if (pending.state == pending_reboot_state::RESTART_PENDING ||
+               pending.state == pending_reboot_state::REBOOT_REQUIRED) {
+        const char *summary = pending.state == pending_reboot_state::RESTART_PENDING
+                                      ? "zygote restart pending"
+                                      : "reboot required";
         if (header) {
-            printf("\n! Reboot required to finish the last hot install\n");
+            printf("\n! %s: %s\n", summary, pending.reason.c_str());
         } else {
-            printf("\tpending_reboot:\t⚠️ reboot required\n");
+            printf("\tpending_reboot:\t⚠️ %s\n", summary);
         }
     }
     fflush(stdout);

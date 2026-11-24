@@ -66,6 +66,16 @@ void test_marker_subtrees() {
     CHECK_EQ(std::to_string(plan.removal[3]), "6");
     CHECK(plan.depth[3] > plan.depth[2]);
     CHECK(plan.depth[6] > plan.depth[5]);
+    CHECK(neozygisk::validate_zygote_next_removal_roots(records, plan).ok);
+
+    const std::vector<mount_info> covered = {
+            record(1, 0, "/"),
+            record(2, 1, "/system"),
+            record(3, 2, "/system", "/adb/modules/x/system", "overlay"),
+            record(8, 1, "/system"),
+    };
+    const auto covered_plan = neozygisk::build_zygote_next_mount_plan(covered);
+    CHECK(!neozygisk::validate_zygote_next_removal_roots(covered, covered_plan).ok);
 }
 
 void test_private_propagation() {

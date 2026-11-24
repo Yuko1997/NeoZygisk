@@ -37,9 +37,25 @@ struct Module {
     lib_fd: OwnedFd,
     /// Identity of the source library, so a rescan can tell "same module set" from
     /// "same files": replacing the snapshot drops every companion socket below it.
-    source_stamp: String,
+    source_stamp: SourceStamp,
     /// A handle to the module's companion process socket, if it exists and is running.
     companion: Mutex<Option<UnixStream>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SourceStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+struct LibrarySnapshot {
+    fd: OwnedFd,
+    source_stamp: SourceStamp,
 }
 
 /// The shared context for the daemon, containing all loaded modules and a mount namespace manager
@@ -425,11 +441,11 @@ fn load_modules(ignore_disable: bool) -> Result<Vec<Module>> {
 
         info!("Loading module `{}`...", name);
         match create_library_fd(&so_path) {
-            Ok(lib_fd) => {
+            Ok(snapshot) => {
                 modules.push(Module {
                     name,
-                    lib_fd,
-                    source_stamp: module_source_stamp(&so_path),
+                    lib_fd: snapshot.fd,
+                    source_stamp: snapshot.source_stamp,
                     companion: Mutex::new(None),
                 });
             }
@@ -442,49 +458,61 @@ fn load_modules(ignore_disable: bool) -> Result<Vec<Module>> {
     Ok(modules)
 }
 
-/// Stable identity for a module's source library, without reading the whole file into
-/// memory again. Size and mtime catch a normal install; inode and ctime also catch an
-/// in-place overwrite that preserves the old timestamps.
-fn module_source_stamp(path: &Path) -> String {
-    let metadata = fs::metadata(path).ok();
-    let len = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-    let mtime = metadata
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let ino = metadata.as_ref().map(|m| m.ino()).unwrap_or(0);
-    let ctime = metadata.as_ref().map(|m| m.ctime()).unwrap_or(0);
-    let ctime_nsec = metadata.as_ref().map(|m| m.ctime_nsec()).unwrap_or(0);
-    format!("{len}:{mtime}:{ino}:{ctime}:{ctime_nsec}")
+fn source_stamp(metadata: &fs::Metadata) -> SourceStamp {
+    SourceStamp {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        len: metadata.len(),
+        mtime: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        ctime: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    }
 }
 
-/// Creates a sealed, read-only memfd containing the module's shared library.
+/// Creates a sealed, read-only memfd containing one coherent version of the module library.
 /// This is a security measure to prevent the library from being tampered with after loading.
-fn create_library_fd(so_path: &Path) -> Result<OwnedFd> {
-    let opts = memfd::MemfdOptions::default().allow_sealing(true);
-    let memfd = opts.create("zygisk-module")?;
+fn create_library_fd(so_path: &Path) -> Result<LibrarySnapshot> {
+    for _ in 0..2 {
+        let file = fs::File::open(so_path)?;
+        let before = source_stamp(&file.metadata()?);
+        let opts = memfd::MemfdOptions::default().allow_sealing(true);
+        let memfd = opts.create("zygisk-module")?;
 
-    // Copy the library content into the memfd.
-    let file = fs::File::open(so_path)?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut writer = memfd.as_file();
-    std::io::copy(&mut reader, &mut writer)?;
+        let mut reader = std::io::BufReader::new(&file);
+        let mut writer = memfd.as_file();
+        std::io::copy(&mut reader, &mut writer)?;
 
-    // Apply seals to make the memfd immutable.
-    let mut seals = memfd::SealsHashSet::new();
-    seals.insert(memfd::FileSeal::SealShrink);
-    seals.insert(memfd::FileSeal::SealGrow);
-    seals.insert(memfd::FileSeal::SealWrite);
-    seals.insert(memfd::FileSeal::SealSeal);
+        let after = source_stamp(&file.metadata()?);
+        if before != after {
+            warn!(
+                "Module library changed while it was copied: {}",
+                so_path.display()
+            );
+            continue;
+        }
 
-    if let Err(e) = memfd.add_seals(&seals) {
-        // Ignore errors for the sake of compatibility
-        warn!("Failed to add seals : {}", e);
+        // Apply seals to make the memfd immutable.
+        let mut seals = memfd::SealsHashSet::new();
+        seals.insert(memfd::FileSeal::SealShrink);
+        seals.insert(memfd::FileSeal::SealGrow);
+        seals.insert(memfd::FileSeal::SealWrite);
+        seals.insert(memfd::FileSeal::SealSeal);
+
+        if let Err(e) = memfd.add_seals(&seals) {
+            // Ignore errors for the sake of compatibility
+            warn!("Failed to add seals : {}", e);
+        }
+
+        return Ok(LibrarySnapshot {
+            fd: OwnedFd::from(memfd.into_file()),
+            source_stamp: after,
+        });
     }
-
-    Ok(OwnedFd::from(memfd.into_file()))
+    bail!(
+        "module library kept changing while it was copied: {}",
+        so_path.display()
+    )
 }
 
 /// Creates and binds the main daemon Unix socket.

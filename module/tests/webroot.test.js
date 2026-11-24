@@ -127,6 +127,18 @@ test("a pending reboot is surfaced as a warning", () => {
   assert.equal(context.overallTone(status), "warn");
 });
 
+test("a restart that is still in progress is a warning", () => {
+  const { context } = loadScript("script.js");
+  const status = context.parseStatusProp(
+    "\tmonitor: \t😋 tracing\n" +
+      "\tzygote64:\t😋 injected\n" +
+      "\tdaemon64:\t😋 running\n" +
+      "\tpending_reboot:\t⚠️ zygote restart pending\n",
+  );
+  assert.equal(context.normalizeStatus(status.pending_reboot), "unclean");
+  assert.equal(context.overallTone(status), "warn");
+});
+
 test("status command uses the configured work directory and module id", () => {
   const { context } = loadScript("script.js");
   const command = context.unifiedStatusCommand();

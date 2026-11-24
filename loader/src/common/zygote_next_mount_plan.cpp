@@ -108,6 +108,46 @@ zygote_next_mount_plan build_zygote_next_mount_plan(const std::vector<mount_info
     return plan;
 }
 
+zygote_next_removal_validation validate_zygote_next_removal_roots(
+        const std::vector<mount_info> &records, const zygote_next_mount_plan &plan) {
+    std::set<unsigned int> removal_ids;
+    for (const std::size_t index : plan.removal) removal_ids.insert(records[index].id);
+
+    std::map<std::string, std::set<unsigned int>> referenced_by_target;
+    for (const auto &record : records) {
+        referenced_by_target[record.target].insert(record.parent);
+    }
+
+    std::map<std::string, unsigned int> topmost;
+    std::set<std::string> ambiguous;
+    for (const auto &record : records) {
+        const auto referenced = referenced_by_target.find(record.target);
+        if (referenced != referenced_by_target.end() &&
+            referenced->second.count(record.id) != 0) {
+            continue;
+        }
+        if (!topmost.emplace(record.target, record.id).second) ambiguous.insert(record.target);
+    }
+
+    std::set<std::string> checked_targets;
+    for (const std::size_t index : plan.removal) {
+        const std::string &target = records[index].target;
+        if (!checked_targets.insert(target).second) continue;
+
+        const auto top = topmost.find(target);
+        if (top == topmost.end()) {
+            return {false, "the mount point of a root managed record vanished"};
+        }
+        if (ambiguous.count(target) != 0) {
+            return {false, "a mount point has more than one independent topmost record"};
+        }
+        if (removal_ids.count(top->second) == 0) {
+            return {false, "a root managed record is covered by an unrelated mount"};
+        }
+    }
+    return {true, ""};
+}
+
 bool verify_recursive_private_propagation(const std::vector<mount_info> &records,
                                           const char **error) {
     for (const auto &record : records) {

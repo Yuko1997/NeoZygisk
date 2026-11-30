@@ -50,7 +50,27 @@ target_include_directories(mount_plan_test PRIVATE
     ${LOADER_SRC}/include
 )
 
+add_executable(zygote_identity_test
+    zygote_identity_test.cpp
+    ${LOADER_SRC}/common/zygote_identity.cpp
+)
+target_include_directories(zygote_identity_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${LOADER_SRC}/include
+)
+
+add_executable(steady_state_test
+    steady_state_test.cpp
+    ${LOADER_SRC}/common/steady_state.cpp
+)
+target_include_directories(steady_state_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${LOADER_SRC}/include
+)
+
 enable_testing()
 add_test(NAME mount_marker_test COMMAND mount_marker_test)
 add_test(NAME mount_info_test COMMAND mount_info_test)
 add_test(NAME mount_plan_test COMMAND mount_plan_test)
+add_test(NAME zygote_identity_test COMMAND zygote_identity_test)
+add_test(NAME steady_state_test COMMAND steady_state_test)

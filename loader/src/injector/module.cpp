@@ -464,10 +464,7 @@ void ZygiskContext::app_specialize_post() {
     env->ReleaseStringUTFChars(args.app->nice_name, process);
 }
 
-void ZygiskContext::server_specialize_pre() {
-    run_modules_pre();
-    zygiskd::SystemServerStarted();
-}
+void ZygiskContext::server_specialize_pre() { run_modules_pre(); }
 
 void ZygiskContext::server_specialize_post() { run_modules_post(); }
 

@@ -68,7 +68,6 @@ enum class SocketAction {
     RequestCompanionSocket,
     GetModuleDir,
     ZygoteRestart,
-    SystemServerStarted,
     RefreshModules,
 };
 
@@ -95,8 +94,6 @@ int ConnectCompanion(size_t index);
 int GetModuleDir(size_t index);
 
 void ZygoteRestart();
-
-void SystemServerStarted();
 
 /// Asks the daemon to rebuild its module snapshot from disk, and waits for the result.
 /// Synchronous on purpose: the rearm path must not inject against a stale snapshot. The

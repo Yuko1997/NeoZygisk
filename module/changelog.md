@@ -1,3 +1,10 @@
+- Removed in-place hot installation; installs and updates now require a full cold reboot.
+- The monitor now detaches from init once the boot-time zygotes are injected, and re-arms automatically when a watched zygote or `zygote_next` exits.
+- A failed `PTRACE_DETACH(init)` now keeps the traced state visible and schedules a retry instead of reporting a false detached state.
+- Steady-state detach now waits for scheduled re-seizes and rearm attempts, native cleanup fallback no longer triggers a kill/restart loop, and failed process-option setup always resumes the tracee.
+- Zygote watch registration is retried before init detaches, daemon loss invalidates the injected status, and zygote restart outcomes remain visible in status after the detached worker finishes.
+- Transient `/proc/<pid>/stat` read or parse failures no longer count as process exits; only an absent PID or changed start time triggers re-arm.
+- Running zygote discovery now accepts the real zygote behind `stub_zygote`, using executable, command line, `comm` and parentage checks.
 - Added a KernelSU/APatch WebUI for injector, Android 17 native zygote, loaded modules and device status.
 - Synced with upstream `cc0bbba`.
-- Various fixes and improvements: hot installs now restart zygote with a `pending_reboot` fallback, forked children keep the descriptors the framework expects, companion processes are reaped, stale `ptrace_message` is cleared, and older ksud can install the packaged `sepolicy.rule`.
+- Various fixes and improvements: forked children keep the descriptors the framework expects, companion processes are reaped, stale `ptrace_message` is cleared, and older ksud can install the packaged `sepolicy.rule`.

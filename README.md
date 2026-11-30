@@ -8,25 +8,28 @@ KernelSU and can replace Magisk's built-in Zygisk on supported devices.
 
 - Zygisk API compatibility with Magisk's implementation.
 - A minimal injection path with short-lived tracing and trace cleanup after module loading.
+- Steady-state operation leaves init untraced once the boot-time zygotes are injected.
 - DenyList-aware mount isolation for applications that must not see root or module mounts.
 - Dedicated Android 17 `zygote_next` handling for native isolated services.
 - SELinux rules scoped to the operations required by each cleanup path.
 - A KernelSU/APatch WebUI for injector, daemon, module, and device status.
-- Hot module updates that restart zygote, or a clear `pending_reboot` fallback when they cannot complete.
+- Every install or update requires a full cold reboot so the monitor, daemon and injector change together.
 
 ## How It Works
 
 NeoZygisk traces the platform zygote startup path, injects modules into application processes, and removes its
 injection traces once the modules have finished loading. The same monitor also supports stub zygote chains used by some
-devices and emulators.
+devices and emulators. After the boot-time zygotes are injected, the monitor detaches from init and watches those
+processes instead. A watched zygote or `zygote_next` exit re-arms the monitor, so a restart is still caught without
+leaving a permanent `TracerPid` on init.
 
 For DenyList entries, NeoZygisk prevents the application from inheriting root and module mounts. The existing app
 zygote path is unchanged. A process marked for unmounting receives a clean mount namespace before it begins running
 application code.
 
 The monitor forks one `zygiskd` daemon per active ABI. The daemon owns the module snapshot and the module companion
-processes, and it is bound to the monitor's lifetime. A hot update therefore replaces the monitor and restarts zygote
-so the new daemon and injector take over together.
+processes, and it is bound to the monitor's lifetime. Installs and updates therefore become active on the next cold
+boot, when both processes start from the same module version.
 
 ### Android 17 Native Zygote
 
@@ -63,21 +66,9 @@ Install the packaged ZIP from the root manager. Recovery-only installation is no
 
 ## Updating
 
-Install the new ZIP from the root manager as usual. KernelSU can hot-install when all of these are true:
-
-- `ksud` is version 32683 or newer.
-- A live monitor owns `/data/system/neozygisk/init_monitor`.
-- Init is still traced by that monitor.
-- The module did not write `system.prop`.
-
-On that path NeoZygisk replaces the module directory, stops the old monitor, starts a new monitor, and restarts
-zygote. The restart recreates running applications, but it does not reboot the device; the new daemon and injector
-take effect immediately.
-
-A fresh install, a monitor from the legacy `/data/adb/neozygisk` directory, an older `ksud`, or a failed handoff
-falls back to `Reboot required`. A handoff in progress is recorded for the current boot as
-`pending_reboot` with state `zygote restart pending`; it becomes `reboot required` if the detached
-`stop`/`start` worker fails.
+Install the new ZIP from the root manager, then perform a full reboot. NeoZygisk intentionally does not replace a
+live monitor or switch module binaries in place. Until the reboot, the running version keeps doing whatever it was
+doing when the ZIP was installed.
 
 ## WebUI
 
@@ -87,28 +78,30 @@ Status is read through the tracer from the monitor-owned `/data/system/neozygisk
 the WebUI does not depend on the shell being able to read that directory directly. Module metadata
 and daemon display text remain in the human-readable `module.prop` view.
 
-The hot-install marker is cleared only after the restarted `system_server` reaches the new injector,
-which proves the new monitor, daemon and zygote are working together. A marker from an earlier boot
-is stale and is ignored.
-
-A successful hot install restarts zygote (not a full reboot) so the new monitor's daemon and
-injector take effect immediately.
+The WebUI reports the processes from the current boot. After installing a ZIP, expect the old version to remain
+active until the device is fully rebooted.
 
 ## Troubleshooting
 
 If a module update succeeds but Zygisk modules are not loading, check the status first:
 
 ```text
-monitor:     tracing
+monitor:     tracing (init detached)
 zygote64:    injected
 daemon64:    running
 zygote_next: cleaned
 ```
 
-The `daemon64` line is the important one. A state with only `monitor: tracing` means the monitor
-is armed but the running zygote has not been replaced yet, so no `zygiskd` daemon is serving new
-processes. If the hot-install restart has already failed, reboot to let the new version start with
-the next zygote.
+The `daemon64` line is the important one. `tracing (init detached)` is the normal steady state:
+the monitor keeps watching the injected processes without holding a `ptrace` attachment on init.
+A state with only `monitor: tracing` means init is still attached while the running zygote has not
+been replaced yet, so no `zygiskd` daemon is serving new processes. Follow the status and boot logs before
+deciding whether the current module set is healthy.
+
+`tracing (init detached; reattach pending)` means init is not currently attached and the monitor is
+retrying the re-seize. The monitor will not detach again until that recovery settles. A
+`restart:` line records the last zygote restart request for the current boot; `pending` or
+`failed` values need attention.
 
 Also check:
 
@@ -117,8 +110,7 @@ ps -A | grep -E 'zygisk-ptrace64|zygiskd'
 logcat -d | grep -E 'Failed to receive client FD|system service is not ready'
 ```
 
-If `status --raw` contains `pending_reboot`, wait for the zygote restart while it says
-`zygote restart pending`. If it says `reboot required`, reboot to activate the installed version.
+After installing or updating NeoZygisk, perform a full reboot before checking the status.
 
 ## Build
 
@@ -134,13 +126,21 @@ zygote_next fault injection. Debug builds enable both.
 
 ## Tests
 
-Host tests cover mountinfo parsing, the DuckDetector marker predicate, mount subtree planning, propagation checks, and
-snapshot preservation. On Windows they can be built with the Android NDK and optionally run on a connected device:
+Host tests cover mountinfo parsing, the DuckDetector marker predicate, mount subtree planning, propagation checks,
+snapshot preservation, zygote identity, and the steady-state detach/fallback gates. On Windows they can be built with
+the Android NDK and optionally run on a connected device:
 
 ```powershell
 .\loader\tests\host\build_and_run.ps1
 .\loader\tests\host\build_and_run.ps1 -Device emulator-5554
 node --test module/tests/webroot.test.js
+```
+
+After a full cold boot, the read-only device matrix checker validates init, zygote,
+daemon and library state. On a stub-zygote device, add `-RequireStub`:
+
+```powershell
+.\loader\tests\device\check_zygote_matrix.ps1 -Device <serial> -RequireStub
 ```
 
 On Linux, the same tests can be built directly with CMake:

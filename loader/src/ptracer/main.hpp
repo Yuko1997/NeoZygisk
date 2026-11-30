@@ -25,10 +25,9 @@ enum Command {
     ZYGOTE_INJECTED = 4,
     DAEMON_SET_INFO = 5,
     DAEMON_SET_ERROR_INFO = 6,
-    SYSTEM_SERVER_STARTED = 7,
     // The single late-start entry point, from the service stage, a late load or a root
     // shell: refresh the module snapshot and attach whatever is up and not yet hooked.
-    REARM = 8
+    REARM = 7
 };
 
 /// The control socket's wire format for the commands that carry something: the ones that
@@ -54,8 +53,6 @@ inline const char *name_of(Command cmd) {
         return "daemon_set_info";
     case DAEMON_SET_ERROR_INFO:
         return "daemon_set_error_info";
-    case SYSTEM_SERVER_STARTED:
-        return "system_server_started";
     case REARM:
         return "rearm";
     default:

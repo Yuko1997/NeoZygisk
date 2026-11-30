@@ -279,10 +279,6 @@ fn handle_connection(mut stream: UnixStream, context: Arc<AppContext>) -> Result
                 warn!("Serving the previous module snapshot: {:?}", e);
             }
         }
-        DaemonSocketAction::SystemServerStarted => {
-            let value = constants::SYSTEM_SERVER_STARTED;
-            utils::unix_datagram_sendto(CONTROLLER_SOCKET.get().unwrap(), &value.to_le_bytes())?;
-        }
         DaemonSocketAction::RefreshModules => {
             let ignore_disable = stream.read_u8()? != 0;
             // Synchronous: the rearm path waits for this before injecting anything.

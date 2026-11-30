@@ -5,8 +5,6 @@ DEBUG=@DEBUG@
 MIN_APATCH_VERSION=@MIN_APATCH_VERSION@
 MIN_KSU_VERSION=@MIN_KSU_VERSION@
 MIN_KSUD_VERSION=@MIN_KSUD_VERSION@
-# KernelSU added MODULE_HOT_INSTALL_REQUEST in commit 200818c, versionCode 32683.
-MIN_KSUD_HOT_INSTALL_VERSION=32683
 MIN_MAGISK_VERSION=@MIN_MAGISK_VERSION@
 WORK_DIRECTORY=@WORK_DIRECTORY@
 
@@ -106,7 +104,6 @@ extract "$ZIPFILE" 'action.sh'       "$MODPATH"
 extract "$ZIPFILE" 'module.prop'     "$MODPATH"
 extract "$ZIPFILE" 'post-fs-data.sh' "$MODPATH"
 extract "$ZIPFILE" 'late-load.sh'    "$MODPATH"
-extract "$ZIPFILE" 'hotinstall.sh'   "$MODPATH"
 extract "$ZIPFILE" 'service.sh'      "$MODPATH"
 extract "$ZIPFILE" 'uninstall.sh'    "$MODPATH"
 mv "$TMPDIR/sepolicy.rule" "$MODPATH"
@@ -197,18 +194,7 @@ if [ "$HUAWEI_MAPLE_ENABLED" == "1" ]; then
   echo "ro.maple.enable=0" >>"$MODPATH/system.prop"
 fi
 
-# Hot install can only replace a monitor that is already running. A fresh install has no
-# monitor, and a monitor from the old work directory cannot be reached through the new
-# path, so both cases must take the reboot instead of starting a monitor that cannot seize
-# init. The Maple workaround above also needs the reboot because KSU's hot-install path
-# loads no system.prop.
-if [ "$KSU" ] && [ "$KSU_VER_CODE" -ge "$MIN_KSUD_HOT_INSTALL_VERSION" ] &&
-  [ ! -f "$MODPATH/system.prop" ] &&
-  [ -S "$WORK_DIRECTORY/init_monitor" ] &&
-  grep -q 'TracerPid:[[:space:]]*[1-9]' /proc/1/status; then
-  ui_print "- Applying with a zygote restart (no full reboot)"
-  export MODULE_HOT_INSTALL_REQUEST=true
-  export MODULE_HOT_RUN_SCRIPT=hotinstall.sh
-else
-  ui_print "- Reboot required to start NeoZygisk"
-fi
+# Monitor, daemon, injector and module scripts must all come from the same boot. The
+# installer never swaps a live monitor in place.
+rm -f "$WORK_DIRECTORY/pending-reboot"
+ui_print "- Cold reboot required to activate NeoZygisk"

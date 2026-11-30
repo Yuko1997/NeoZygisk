@@ -19,7 +19,7 @@ const STATUS_KEYS = new Set([
   "daemon32",
   "daemon64",
   "zygote_next",
-  "pending_reboot",
+  "restart",
 ]);
 
 const I18N = {
@@ -33,6 +33,7 @@ const I18N = {
     zygote: "Zygote",
     daemon: "Daemon",
     zygote_next: "Zygote next",
+    restart: "Last restart",
     root: "Root",
     rom: "System",
     kernel: "Kernel",
@@ -61,8 +62,6 @@ const I18N = {
     reloaded: "Reloaded",
     load_failed: "Failed to read module status",
     bridge_missing: "No supported WebUI bridge detected",
-    restart_pending_hint: "Hot install restart is in progress; waiting for system_server.",
-    reboot_required_hint: "The last hot install did not finish; reboot to activate the new version.",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk reads the root manager's per-app unmount policy. Set App Profile or Configure DenyList on the apps that must not see root or module mounts.",
   },
@@ -76,6 +75,7 @@ const I18N = {
     zygote: "Zygote",
     daemon: "守護程序",
     zygote_next: "Zygote next",
+    restart: "上次重啟",
     root: "Root 方案",
     rom: "系統",
     kernel: "核心",
@@ -104,8 +104,6 @@ const I18N = {
     reloaded: "已重新整理",
     load_failed: "讀取模組狀態失敗",
     bridge_missing: "找不到支援的 WebUI bridge",
-    restart_pending_hint: "熱更新重啟進行中，正在等待 system_server。",
-    reboot_required_hint: "上次熱更新未完成，請重新開機以啟用新版本。",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 讀取 Root 管理器的按應用卸載策略。請在 App Profile 或 DenyList 設定不應看到 Root/模組掛載的應用。",
   },
@@ -119,6 +117,7 @@ const I18N = {
     zygote: "Zygote",
     daemon: "守护进程",
     zygote_next: "Zygote next",
+    restart: "上次重启",
     root: "Root 方案",
     rom: "系统",
     kernel: "内核",
@@ -147,8 +146,6 @@ const I18N = {
     reloaded: "已刷新",
     load_failed: "读取模块状态失败",
     bridge_missing: "找不到支持的 WebUI bridge",
-    restart_pending_hint: "热更新重启进行中，正在等待 system_server。",
-    reboot_required_hint: "上次热更新未完成，请重启以启用新版本。",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 读取 Root 管理器的按应用卸载策略。请在 App Profile 或 DenyList 中配置不应看到 Root/模块挂载的应用。",
   },
@@ -365,13 +362,14 @@ function unifiedStatusCommand() {
 function normalizeStatus(raw) {
   const value = String(raw || "").toLowerCase();
   if (!value) return "unknown";
+  if (value.includes("reattach pending")) return "unclean";
   if (value.includes("not injected")) return "not_injected";
   if (value.includes("needs restart")) return "unclean";
-  if (value.includes("restart pending")) return "unclean";
-  if (value.includes("reboot required")) return "unclean";
   if (value.includes("cleanup failed") || value.includes("fallback") || value.includes("restarting")) {
     return "unclean";
   }
+  if (value.includes("failed") || value.includes("pending")) return "unclean";
+  if (value.includes("succeeded")) return "clean";
   if (value === "clean" || value === "cleaned" || value.includes("clean mount view")) return "clean";
   if (value.includes("tracing")) return "tracing";
   if (value.includes("injected")) return "injected";
@@ -397,11 +395,11 @@ function overallTone(status) {
   const zygote = normalizeStatus(status.zygote64 || status.zygote32 || status.zygote);
   const daemon = normalizeStatus(status.daemon64 || status.daemon32 || status.daemon);
   const next = status.zygote_next ? normalizeStatus(status.zygote_next) : null;
-  const pending = status.pending_reboot ? normalizeStatus(status.pending_reboot) : null;
+  const restart = status.restart ? normalizeStatus(status.restart) : null;
 
   if (BAD_STATUSES.has(monitor) || BAD_STATUSES.has(zygote)) return "down";
   if (BAD_STATUSES.has(daemon) ||
-      [monitor, zygote, daemon, next, pending].includes("unclean")) {
+      [monitor, zygote, daemon, next, restart].includes("unclean")) {
     return "warn";
   }
   if ([monitor, zygote, daemon].every((value) => GOOD_STATUSES.has(value)) &&
@@ -415,11 +413,7 @@ function renderHero(tone) {
   const classes = { ok: "tone-ok", warn: "tone-warn", down: "tone-down", unknown: "tone-neutral" };
   $("hero").className = `hero ${classes[tone]}`;
   $("hero-title").textContent = t(`status_${tone}`);
-  const pendingReboot = snapshot && snapshot.status && snapshot.status.pending_reboot;
-  const pendingHint = String(pendingReboot || "").toLowerCase().includes("restart pending")
-    ? "restart_pending_hint"
-    : "reboot_required_hint";
-  $("hero-sub").textContent = pendingReboot ? t(pendingHint) : t(`status_${tone}_hint`);
+  $("hero-sub").textContent = t(`status_${tone}_hint`);
 }
 
 function normalizeRootName(name) {
@@ -527,6 +521,9 @@ function renderOverview() {
   const hasNext = Boolean(status.zygote_next);
   $("row-zygote-next").hidden = !hasNext;
   if (hasNext) renderStatus("v-zygote-next", status.zygote_next);
+  const hasRestart = Boolean(status.restart);
+  $("row-restart").hidden = !hasRestart;
+  if (hasRestart) renderStatus("v-restart", status.restart);
   renderHero(overallTone(status));
 
   renderModules(modules);
@@ -537,6 +534,7 @@ function renderFailure() {
   renderStatus("v-zygote", "unknown");
   renderStatus("v-daemon", "unknown");
   $("row-zygote-next").hidden = true;
+  $("row-restart").hidden = true;
   renderHero("unknown");
   $("v-subtitle").textContent = "-";
   $("v-root").textContent = "-";

@@ -34,6 +34,7 @@
 
 #include "daemon.hpp"
 #include "logging.hpp"
+#include "zygote_identity.hpp"
 
 /**
  * @brief Scans and parses the /proc/[pid]/maps file for a given process.
@@ -85,127 +86,6 @@ std::vector<MapInfo> MapInfo::Scan(const std::string &pid) {
     free(line);
     return info;
 }
-
-namespace {
-
-constexpr const char *kBootIdPath = "/proc/sys/kernel/random/boot_id";
-constexpr const char *kPendingRebootName = "pending-reboot";
-
-std::string pending_reboot_path() { return zygiskd::GetTmpPath() + "/" + kPendingRebootName; }
-
-std::string read_text_file(const char *path, size_t limit = 512) {
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd == -1) return {};
-    std::string result(limit, '\0');
-    ssize_t bytes;
-    do {
-        bytes = read(fd, result.data(), result.size());
-    } while (bytes == -1 && errno == EINTR);
-    close(fd);
-    if (bytes <= 0) return {};
-    result.resize(static_cast<size_t>(bytes));
-    while (!result.empty() &&
-           (result.back() == '\n' || result.back() == '\r' || result.back() == ' ')) {
-        result.pop_back();
-    }
-    return result;
-}
-
-std::string current_boot_id() { return read_text_file(kBootIdPath, 128); }
-
-}  // namespace
-
-pending_reboot_status read_pending_reboot() {
-    const std::string path = pending_reboot_path();
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) {
-        if (errno == ENOENT) return {};
-        return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker is unreadable"};
-    }
-
-    char buffer[512] = {};
-    ssize_t bytes;
-    do {
-        bytes = read(fd, buffer, sizeof(buffer) - 1);
-    } while (bytes == -1 && errno == EINTR);
-    close(fd);
-    if (bytes < 0) {
-        return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker is unreadable"};
-    }
-    const std::string content(buffer, static_cast<size_t>(bytes));
-    std::vector<std::string> lines;
-    size_t start = 0;
-    while (start <= content.size()) {
-        const size_t end = content.find('\n', start);
-        const std::string line =
-                content.substr(start, end == std::string::npos ? std::string::npos : end - start);
-        lines.push_back(line);
-        if (end == std::string::npos) break;
-        start = end + 1;
-    }
-    if (lines.size() < 3 || lines[0] != "v1") {
-        return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker is invalid"};
-    }
-
-    const std::string boot_id = current_boot_id();
-    if (boot_id.empty()) {
-        return {pending_reboot_state::REBOOT_REQUIRED, "the current boot ID is unreadable"};
-    }
-    if (lines[1] != boot_id) return {pending_reboot_state::STALE, {}};
-
-    std::string reason = lines.size() > 3 ? lines[3] : "";
-    if (lines[2] == "restart-pending") {
-        return {pending_reboot_state::RESTART_PENDING,
-                reason.empty() ? "waiting for zygote restart" : reason};
-    }
-    if (lines[2] == "reboot-required") {
-        return {pending_reboot_state::REBOOT_REQUIRED,
-                reason.empty() ? "zygote restart failed" : reason};
-    }
-    return {pending_reboot_state::REBOOT_REQUIRED, "hot install marker has an unknown state"};
-}
-
-bool write_pending_reboot(pending_reboot_state state, const char *reason) {
-    if (state != pending_reboot_state::RESTART_PENDING &&
-        state != pending_reboot_state::REBOOT_REQUIRED) {
-        LOGE("refusing to write a resolved hot install state");
-        return false;
-    }
-    const std::string boot_id = current_boot_id();
-    if (boot_id.empty()) {
-        LOGE("cannot read the boot ID for the hot install marker");
-        return false;
-    }
-
-    std::string why = reason != nullptr ? reason : "";
-    for (char &ch : why) {
-        if (ch == '\n' || ch == '\r') ch = ' ';
-    }
-    const std::string marker = "v1\n" + boot_id + "\n" +
-                               (state == pending_reboot_state::REBOOT_REQUIRED
-                                        ? "reboot-required\n"
-                                        : "restart-pending\n") +
-                               why + "\n";
-    const std::string path = pending_reboot_path();
-    const std::string temp = path + ".tmp." + std::to_string(getpid());
-    const int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd == -1) {
-        PLOGE("write hot install marker");
-        return false;
-    }
-    const ssize_t bytes = write(fd, marker.data(), marker.size());
-    const bool synced = fsync(fd) == 0;
-    close(fd);
-    if (bytes != static_cast<ssize_t>(marker.size()) || !synced ||
-        rename(temp.c_str(), path.c_str()) == -1) {
-        unlink(temp.c_str());
-        LOGE("could not write the complete hot install marker");
-        return false;
-    }
-    return true;
-}
-
-void clear_pending_reboot() { unlink(pending_reboot_path().c_str()); }
 
 /**
  * @brief Writes data to another process's memory using process_vm_writev.
@@ -950,11 +830,10 @@ std::string get_program(int pid) {
  * @brief Returns the module directory, resolved once from /proc/self/exe
  *        ($MODDIR/bin/zygisk-ptrace64 -> $MODDIR).
  *
- * Nothing the monitor needs may be named relative to the working directory. A hot install
- * renames the live module directory into ksud's trash, so a monitor that inherited it keeps
- * resolving to the retired copy until the next boot deletes it; the late-load entry point is
- * a root shell, whose working directory is wherever the user happened to be. Pinned on first
- * use so the answer stays the path the running binary was started from.
+ * Nothing the monitor needs may be named relative to the working directory. Installing a
+ * new module ZIP can rename the live directory while the previous monitor is still running;
+ * the late-load entry point may also be a root shell whose working directory is arbitrary.
+ * Pinned on first use so the answer stays the path the running binary was started from.
  */
 const std::string &get_module_dir() {
     static const std::string dir = [] {
@@ -1108,23 +987,24 @@ pid_t get_tracer_pid(pid_t pid) {
     return -1;
 }
 
-/**
- * @brief Tests whether argv says a process is a zygote.
- */
-bool has_zygote_cmdline(pid_t pid) {
+bool is_zygote_process(pid_t pid, std::string_view executable) {
+    const std::string comm = get_comm(pid);
+    if (comm != "main") return false;
+
+    const pid_t parent_pid = get_ppid(pid);
+    auto parent = zygisk::zygote_identity::ParentKind::Other;
+    if (parent_pid == 1) {
+        parent = zygisk::zygote_identity::ParentKind::Init;
+    } else if (parent_pid > 1 &&
+               get_program(parent_pid).find("stub_zygote") != std::string::npos) {
+        parent = zygisk::zygote_identity::ParentKind::Stub;
+    }
+
     auto argv = read_cmdline(pid);
-    if (argv.empty()) return false;
-
-    std::string_view name = argv.front();
-    if (auto slash = name.rfind('/'); slash != std::string_view::npos) {
-        name.remove_prefix(slash + 1);
-    }
-    if (name.starts_with("zygote")) return true;
-
-    for (const auto &arg : argv) {
-        if (arg == "--zygote") return true;
-    }
-    return false;
+    std::vector<std::string_view> views;
+    views.reserve(argv.size());
+    for (const auto &arg : argv) views.emplace_back(arg);
+    return zygisk::zygote_identity::matches(get_program(pid), executable, comm, views, parent);
 }
 
 /**
@@ -1133,7 +1013,7 @@ bool has_zygote_cmdline(pid_t pid) {
 std::vector<pid_t> find_zygotes() {
     std::vector<pid_t> found;
     for (auto pid : find_processes_by_exe(kZygoteProgram)) {
-        if (get_ppid(pid) == 1 && has_zygote_cmdline(pid)) found.push_back(pid);
+        if (is_zygote_process(pid, kZygoteProgram)) found.push_back(pid);
     }
     return found;
 }

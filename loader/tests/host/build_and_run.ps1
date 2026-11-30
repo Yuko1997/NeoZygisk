@@ -41,6 +41,14 @@ $tests = @{
         "$loader\src\common\mount_marker.cpp",
         "$loader\src\common\zygote_next_mount_plan.cpp"
     )
+    "zygote_identity_test" = @(
+        "$here\zygote_identity_test.cpp",
+        "$loader\src\common\zygote_identity.cpp"
+    )
+    "steady_state_test" = @(
+        "$here\steady_state_test.cpp",
+        "$loader\src\common\steady_state.cpp"
+    )
 }
 
 foreach ($name in $tests.Keys) {

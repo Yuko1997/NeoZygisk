@@ -151,18 +151,16 @@ char get_process_state(pid_t pid);
 
 /// Reads the pid tracing this process from /proc/<pid>/status: its pid, 0 when untraced, or
 /// -1 when unreadable. Only one process may trace init, which makes this the answer to "is a
-/// monitor still attached": its socket closes before it dies, so a replacement waits out the
-/// attachment.
+/// monitor still attached". A monitor in steady state deliberately leaves init untraced, so
+/// callers deciding whether an old monitor is gone also check its control socket.
 pid_t get_tracer_pid(pid_t pid);
 
-/// Tests whether argv says this is a zygote, in either of the two shapes it has. The
-/// executable and init parentage are not enough: anything a boot script backgrounds is
-/// reparented to init, and a framework's daemon is typically app_process under a
-/// --nice-name. argv settles it -- init passes --zygote, and argv[0] becomes "zygote64" --
-/// while comm stays "main" through both.
-bool has_zygote_cmdline(pid_t pid);
+/// Applies the complete zygote identity check: executable, command line, comm and either an
+/// init or stub_zygote parent. The stub parent is required for devices that start the real
+/// zygote through a process factory instead of as a direct init child.
+bool is_zygote_process(pid_t pid, std::string_view executable);
 
-/// Finds every running zygote of this build's own ABI, the only one it can inject.
+/// Finds every running zygote of this build's own ABI, including one behind stub_zygote.
 std::vector<pid_t> find_zygotes();
 
 /// Tests whether a process already has a library whose path contains this suffix mapped.
@@ -170,25 +168,3 @@ std::vector<pid_t> find_zygotes();
 /// itself rather than from monitor state a previous instance would not have shared. It says
 /// nothing about hooks: only the daemon's heartbeat does.
 bool has_library_mapped(pid_t pid, std::string_view suffix);
-
-enum class pending_reboot_state {
-    ABSENT,
-    RESTART_PENDING,
-    REBOOT_REQUIRED,
-    STALE,
-};
-
-struct pending_reboot_status {
-    pending_reboot_state state = pending_reboot_state::ABSENT;
-    std::string reason;
-};
-
-/// Reads the hot-install marker and resolves it against the current boot.
-pending_reboot_status read_pending_reboot();
-
-/// Writes the marker for this boot. A pending restart becomes a required reboot
-/// when the detached restart worker records a failed stop or start.
-bool write_pending_reboot(pending_reboot_state state, const char *reason);
-
-/// Removes the marker once system_server proves the new injection path works.
-void clear_pending_reboot();

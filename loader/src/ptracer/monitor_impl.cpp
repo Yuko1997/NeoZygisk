@@ -4,10 +4,13 @@
 #include <signal.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdint>
@@ -20,6 +23,7 @@
 #include "files.hpp"
 #include "logging.hpp"
 #include "monitor.hpp"
+#include "steady_state.hpp"
 #include "utils.hpp"
 #include "zygote_next_cleanup.hpp"
 
@@ -28,6 +32,12 @@ namespace {
 constexpr const char *kBootIdPath = "/proc/sys/kernel/random/boot_id";
 constexpr const char *kNativeRestartMarker =
         WORK_DIRECTORY "/neozygisk-zygote-next-restarted.boot";
+
+long long monotonic_ms() {
+    struct timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<long long>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+}
 
 std::string read_small_text_file(const char *path) {
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -44,18 +54,29 @@ std::string read_small_text_file(const char *path) {
     return result;
 }
 
-bool read_process_start_time(pid_t pid, unsigned long long *start_time) {
+enum class ProcessProbeResult {
+    Found,
+    Gone,
+    Error,
+};
+
+ProcessProbeResult classify_probe_failure(pid_t pid) {
+    if (kill(pid, 0) == -1 && errno == ESRCH) return ProcessProbeResult::Gone;
+    return ProcessProbeResult::Error;
+}
+
+ProcessProbeResult read_process_start_time(pid_t pid, unsigned long long *start_time) {
     const std::string path = "/proc/" + std::to_string(pid) + "/stat";
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd == -1) return false;
+    if (fd == -1) return classify_probe_failure(pid);
 
     char buffer[1024] = {};
     const ssize_t bytes = read(fd, buffer, sizeof(buffer) - 1);
     close(fd);
-    if (bytes <= 0) return false;
+    if (bytes <= 0) return classify_probe_failure(pid);
 
     char *cursor = strrchr(buffer, ')');
-    if (cursor == nullptr) return false;
+    if (cursor == nullptr) return ProcessProbeResult::Error;
     cursor += 4;  // Skip ')', the state character, and both separators.
 
     // Fields 4..21 are numeric; field 22 is the process start time.
@@ -63,14 +84,14 @@ bool read_process_start_time(pid_t pid, unsigned long long *start_time) {
         while (*cursor == ' ') cursor++;
         char *end = nullptr;
         const unsigned long long value = strtoull(cursor, &end, 10);
-        if (end == cursor) return false;
+        if (end == cursor) return ProcessProbeResult::Error;
         if (field == 22) {
             *start_time = value;
-            return true;
+            return ProcessProbeResult::Found;
         }
         cursor = end;
     }
-    return false;
+    return ProcessProbeResult::Error;
 }
 
 bool is_native_zygote_process(pid_t pid);
@@ -99,7 +120,9 @@ bool native_cleanup_handled_for_boot() {
     const pid_t marker_pid = static_cast<pid_t>(pid_value);
     if (!is_native_zygote_process(marker_pid)) return false;
     unsigned long long current_start = 0;
-    if (!read_process_start_time(marker_pid, &current_start)) return false;
+    if (read_process_start_time(marker_pid, &current_start) != ProcessProbeResult::Found) {
+        return false;
+    }
     return current_start == start_value;
 }
 
@@ -110,7 +133,7 @@ bool mark_native_cleanup_handled_for_boot(pid_t pid) {
         return false;
     }
     unsigned long long start_time = 0;
-    if (!read_process_start_time(pid, &start_time)) {
+    if (read_process_start_time(pid, &start_time) != ProcessProbeResult::Found) {
         LOGE("cannot read the start time of native zygote PID %d", pid);
         return false;
     }
@@ -139,9 +162,43 @@ bool is_native_zygote_process(pid_t pid) {
             .starts_with("/system/bin/zygote_next");
 }
 
-/// Android can start zygote_next before module post-fs-data runs. Such a
-/// process is outside the monitor's fork ancestry and can never produce an exec
-/// event. Restart it once after init is attached so the replacement is traced.
+struct SteadyProcessScan {
+    std::vector<pid_t> zygotes;
+    bool native_zygote = false;
+};
+
+/// One /proc pass for both native and app zygotes. The steady-state scan runs
+/// on every long-lived device, so it must not enumerate /proc twice per tick.
+SteadyProcessScan scan_steady_processes() {
+    SteadyProcessScan result;
+    DIR *proc = opendir("/proc");
+    if (proc == nullptr) {
+        PLOGE("open /proc while scanning steady-state processes");
+        return result;
+    }
+
+    while (dirent *entry = readdir(proc)) {
+        char *end = nullptr;
+        errno = 0;
+        const long value = strtol(entry->d_name, &end, 10);
+        if (value <= 1 || end == entry->d_name || *end != '\0' || errno != 0) continue;
+
+        const pid_t pid = static_cast<pid_t>(value);
+        const std::string path = "/proc/" + std::to_string(pid) + "/exe";
+        char target[256] = {};
+        const ssize_t length = readlink(path.c_str(), target, sizeof(target) - 1);
+        if (length <= 0) continue;
+        const std::string_view executable(target, static_cast<size_t>(length));
+        if (executable.starts_with("/system/bin/zygote_next")) {
+            result.native_zygote = true;
+        } else if (executable == kZygoteProgram && is_zygote_process(pid, kZygoteProgram)) {
+            result.zygotes.push_back(pid);
+        }
+    }
+    closedir(proc);
+    return result;
+}
+
 int restart_preexisting_native_zygote() {
     DIR *proc = opendir("/proc");
     if (proc == nullptr) {
@@ -176,6 +233,7 @@ AppMonitor::AppMonitor()
 #else
       zygote_(*this, false),
 #endif
+      lifecycle_handler_(*this),
       tracing_state_(TRACING) {
 }
 
@@ -189,7 +247,13 @@ void AppMonitor::write_monitor_status_section(std::string &status_text) {
     status_text += "\tmonitor: \t";
     switch (tracing_state_) {
     case TRACING:
-        status_text += "😋 tracing";
+        if (init_attached_) {
+            status_text += "😋 tracing";
+        } else if (steady_attach_retry_) {
+            status_text += "⚠️ tracing (init detached; reattach pending)";
+        } else {
+            status_text += "😋 tracing (init detached)";
+        }
         break;
     case STOPPING:
         [[fallthrough]];
@@ -376,33 +440,53 @@ void AppMonitor::run() {
         return;
     }
     event_loop_.RegisterHandler(socket_handler_, EPOLLIN | EPOLLET);
-    // A marker from an earlier boot is stale. A marker from this boot stays
-    // until system_server proves the restarted injection path is working.
-    if (read_pending_reboot().state == pending_reboot_state::STALE) {
-        clear_pending_reboot();
+    if (!lifecycle_handler_.Init()) {
+        LOGE("failed to initialise the lifecycle handler, exiting...");
+        return;
     }
+    event_loop_.RegisterHandler(lifecycle_handler_, EPOLLIN | EPOLLET);
     event_loop_.Loop();
 }
 
 void AppMonitor::request_start() {
-    if (tracing_state_ == STOPPING)
+    if (tracing_state_ == STOPPING) {
         tracing_state_ = TRACING;
-    else if (tracing_state_ == STOPPED) {
-        ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK);
-        LOGI("start tracing init");
+        steady_attach_retry_ = false;
+        note_injection_activity();
+    } else if (tracing_state_ == STOPPED || (tracing_state_ == TRACING && !init_attached_)) {
+        if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == -1) {
+            PLOGE("seize init");
+            steady_attach_retry_ = true;
+        } else {
+            init_attached_ = true;
+            steady_attach_retry_ = false;
+            steady_detach_pending_ = false;
+            note_injection_activity();
+            LOGI("start tracing init");
+        }
         tracing_state_ = TRACING;
     }
     update_status();
 }
 
 void AppMonitor::request_stop(std::string reason) {
-    if (tracing_state_ == TRACING) {
-        LOGI("stop tracing requested");
-        tracing_state_ = STOPPING;
-        monitor_stop_reason_ = std::move(reason);
-        ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+    if (tracing_state_ != TRACING) return;
+
+    LOGI("stop tracing requested");
+    monitor_stop_reason_ = std::move(reason);
+    steady_detach_pending_ = false;
+    steady_rearm_at_ms_ = 0;
+    steady_rearm_attempts_ = 0;
+    if (!init_attached_) {
+        tracing_state_ = STOPPED;
+        lifecycle_handler_.SetInterval(1000);
         update_status();
+        return;
     }
+
+    tracing_state_ = STOPPING;
+    ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+    update_status();
 }
 
 void AppMonitor::request_exit() {
@@ -423,7 +507,7 @@ RearmResult AppMonitor::request_rearm(bool ignore_disable) {
 
     // A rearm asks for injection, so lift a stop the monitor put itself into after a
     // crash loop or a daemon that died with the previous root session.
-    if (tracing_state_ != TRACING) {
+    if (tracing_state_ != TRACING || !init_attached_) {
         request_start();
     }
 
@@ -433,13 +517,288 @@ RearmResult AppMonitor::request_rearm(bool ignore_disable) {
         return result;
     }
 
+    if (result == RearmResult::Injected || result == RearmResult::AlreadyHooked ||
+        result == RearmResult::Injecting) {
+        note_injection_activity();
+    }
     update_status();
     return result;
 }
 
 void AppMonitor::notify_init_detached() {
+    init_attached_ = false;
     tracing_state_ = STOPPED;
+    lifecycle_handler_.SetInterval(1000);
     LOGI("stop tracing init");
+}
+
+void AppMonitor::notify_stop_detach_failed() {
+    tracing_state_ = TRACING;
+    monitor_stop_reason_.clear();
+    detach_not_before_ms_ = monotonic_ms() + 1000;
+    LOGW("failed to stop tracing init; monitor remains armed");
+    update_status();
+}
+
+bool AppMonitor::is_init_attached() const { return init_attached_; }
+
+bool AppMonitor::is_steady_detach_pending() const { return steady_detach_pending_; }
+
+bool AppMonitor::is_steady_attach_retry() const { return steady_attach_retry_; }
+
+void AppMonitor::note_injection_activity() {
+    // A zygote can fork zygote_next or a second ABI's zygote right after it starts. Keep
+    // init attached for a moment so those forks still receive their exec events.
+    constexpr long long kSettleMs = 3000;
+    detach_not_before_ms_ = monotonic_ms() + kSettleMs;
+}
+
+void AppMonitor::notify_injection_failed() {
+    if (tracing_state_ != TRACING) return;
+    steady_rearm_at_ms_ = monotonic_ms() + 1000;
+    steady_rearm_attempts_ = 0;
+    update_status();
+}
+
+void AppMonitor::track_steady_pid(pid_t pid) {
+    if (pid <= 1) return;
+    unsigned long long start_time = 0;
+    if (read_process_start_time(pid, &start_time) != ProcessProbeResult::Found) {
+        if (steady_track_retry_.insert(pid).second) {
+            LOGW("steady state: cannot read start time for process %d; will retry", pid);
+        }
+        return;
+    }
+    steady_track_retry_.erase(pid);
+    auto &process = steady_watch_[pid];
+    process = SteadyProcess{};
+    process.start_time = start_time;
+}
+
+void AppMonitor::notify_steady_detached() {
+    steady_detach_pending_ = false;
+    init_attached_ = false;
+    steady_attach_retry_ = false;
+    steady_next_scan_ms_ = monotonic_ms() + 5000;
+    lifecycle_handler_.SetInterval(250);
+    LOGI("steady state: init is no longer traced");
+    update_status();
+}
+
+void AppMonitor::notify_steady_detach_failed() {
+    // init is still stopped in the ptrace event. The caller resumes it and schedules another
+    // interrupt after a short delay; until a successful DETACH, the public state stays traced.
+    steady_detach_pending_ = false;
+    detach_not_before_ms_ = monotonic_ms() + 1000;
+    LOGW("steady state: failed to detach init, retrying");
+    update_status();
+}
+
+void AppMonitor::on_lifecycle_tick() {
+    if (tracing_state_ != TRACING) return;
+    const long long now = monotonic_ms();
+
+    ptrace_handler_.prune_dead_candidates();
+
+    if (steady_attach_retry_ && !init_attached_) {
+        if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == 0) {
+            init_attached_ = true;
+            steady_attach_retry_ = false;
+            note_injection_activity();
+            LOGI("steady state: init is traced again");
+            update_status();
+        }
+    }
+
+    bool lost = retry_steady_tracking();
+    if (check_steady_watch(now)) lost = true;
+    if (lost) {
+        if (!init_attached_) {
+            // Take init back before the replacement can run un-injected. If the fork already
+            // happened, the rearm below attaches to the process that is already up.
+            request_start();
+            steady_rearm_at_ms_ = now + 1000;
+            steady_rearm_attempts_ = 0;
+            steady_next_scan_ms_ = now + 2000;
+        }
+        note_injection_activity();
+        update_status();
+    }
+
+    if (steady_rearm_at_ms_ != 0 && now >= steady_rearm_at_ms_) {
+        steady_rearm_at_ms_ = 0;
+        const auto result = zygote_.rearm(false, false);
+        update_status();
+        if (result == RearmResult::Failed) {
+            return;
+        }
+        if (result == RearmResult::NoZygote && steady_rearm_attempts_ < 20) {
+            ++steady_rearm_attempts_;
+            steady_rearm_at_ms_ = now + 1000;
+        } else if (result == RearmResult::NeedsRestart) {
+            LOGW("steady state: a zygote carries the library without hooks");
+            request_stop("zygote needs restart");
+            return;
+        } else {
+            steady_rearm_attempts_ = 0;
+        }
+    }
+
+    if (init_attached_) {
+        if (!steady_detach_pending_ && steady_detach_ready(now)) {
+            steady_detach_pending_ = true;
+            if (ptrace(PTRACE_INTERRUPT, 1, 0, 0) == -1) {
+                PLOGE("interrupt init before steady detach");
+                steady_detach_pending_ = false;
+            }
+        }
+        return;
+    }
+
+    if (now >= steady_next_scan_ms_) {
+        steady_next_scan_ms_ = now + 10000;
+        scan_steady_state(now);
+    }
+}
+
+bool AppMonitor::steady_detach_ready(long long now_ms) const {
+    const auto &status = zygote_.get_status();
+    zygisk::steady::DetachInputs inputs;
+    inputs.init_attached = init_attached_;
+    inputs.detach_pending = steady_detach_pending_;
+    inputs.attach_retry = steady_attach_retry_;
+    inputs.rearm_scheduled = steady_rearm_at_ms_ != 0;
+    inputs.track_retry_pending = !steady_track_retry_.empty();
+    inputs.supported = status.supported;
+    inputs.zygote_injected = status.zygote == ZygoteState::Injected;
+    inputs.daemon_running = status.daemon_running;
+    inputs.pending_candidates = ptrace_handler_.has_pending_candidates();
+    inputs.now_ms = now_ms;
+    inputs.not_before_ms = detach_not_before_ms_;
+    return zygisk::steady::can_detach(inputs);
+}
+
+bool AppMonitor::check_steady_watch(long long now_ms) {
+    bool lost = false;
+    for (auto it = steady_watch_.begin(); it != steady_watch_.end();) {
+        unsigned long long start_time = 0;
+        const auto probe = read_process_start_time(it->first, &start_time);
+        if (probe == ProcessProbeResult::Found && start_time == it->second.start_time) {
+            it->second.probe_failures = 0;
+            ++it;
+            continue;
+        }
+        if (probe == ProcessProbeResult::Error) {
+            it->second.probe_failures++;
+            if (now_ms - it->second.last_probe_warning_ms >= 10000) {
+                LOGW("steady state: could not inspect watched process %d; keeping it", it->first);
+                it->second.last_probe_warning_ms = now_ms;
+            }
+            ++it;
+            continue;
+        }
+        const pid_t pid = it->first;
+        it = steady_watch_.erase(it);
+        steady_track_retry_.erase(pid);
+        LOGI("steady state: watched process %d exited", pid);
+        zygote_.notify_zygote_exited(pid);
+        lost = true;
+    }
+    return lost;
+}
+
+bool AppMonitor::retry_steady_tracking() {
+    bool lost = false;
+    for (auto it = steady_track_retry_.begin(); it != steady_track_retry_.end();) {
+        unsigned long long start_time = 0;
+        const auto probe = read_process_start_time(*it, &start_time);
+        if (probe == ProcessProbeResult::Found) {
+            auto &process = steady_watch_[*it];
+            process = SteadyProcess{};
+            process.start_time = start_time;
+            it = steady_track_retry_.erase(it);
+            continue;
+        }
+        if (probe == ProcessProbeResult::Gone) {
+            const pid_t pid = *it;
+            it = steady_track_retry_.erase(it);
+            LOGW("steady state: process %d exited before its watch entry was ready", pid);
+            zygote_.notify_zygote_exited(pid);
+            lost = true;
+            continue;
+        }
+        ++it;
+    }
+    return lost;
+}
+
+void AppMonitor::scan_steady_state(long long now_ms) {
+    const auto scan = scan_steady_processes();
+    // A zygote_next that starts while init is not traced cannot produce the exec event its
+    // one-shot cleanup needs. Restart it once; init is traced again and catches the new one.
+    const bool cleanup_handled = native_cleanup_handled_for_boot();
+    const bool fallback_active = ptrace_handler_.native_fallback_active();
+    const bool native_present = !cleanup_handled && !fallback_active && scan.native_zygote;
+    if (zygisk::steady::should_restart_native(cleanup_handled, native_present, fallback_active)) {
+        request_start();
+        if (is_init_attached() && restart_preexisting_native_zygote() > 0) {
+            LOGI("steady state: restarting zygote_next so it can be intercepted");
+            steady_rearm_at_ms_ = now_ms + 2000;
+            steady_rearm_attempts_ = 0;
+            note_injection_activity();
+            return;
+        }
+    }
+
+    // Fallback for a fork that raced the re-seize. Attaching to the running zygote is what
+    // rearm already does for a system that was armed late.
+    for (const pid_t pid : scan.zygotes) {
+        if (steady_watch_.count(pid) != 0) continue;
+        if (!has_library_mapped(pid, "libzygisk.so")) {
+            LOGI("steady state: zygote %d is not injected; rearming", pid);
+            request_start();
+            steady_rearm_at_ms_ = now_ms;
+            steady_rearm_attempts_ = 0;
+            return;
+        }
+        track_steady_pid(pid);
+    }
+}
+
+// --- LifecycleHandler Method Implementations ---
+
+int AppMonitor::LifecycleHandler::GetFd() { return fd_; }
+
+bool AppMonitor::LifecycleHandler::Init() {
+    fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (fd_ == -1) {
+        PLOGE("create the lifecycle timer");
+        return false;
+    }
+    SetInterval(1000);
+    return true;
+}
+
+void AppMonitor::LifecycleHandler::SetInterval(int milliseconds) {
+    if (fd_ < 0) return;
+    struct itimerspec spec{};
+    spec.it_interval.tv_sec = milliseconds / 1000;
+    spec.it_interval.tv_nsec = (milliseconds % 1000) * 1000000L;
+    spec.it_value = spec.it_interval;
+    if (timerfd_settime(fd_, 0, &spec, nullptr) == -1) {
+        PLOGE("set the lifecycle timer to %dms", milliseconds);
+    }
+}
+
+void AppMonitor::LifecycleHandler::HandleEvent(EventLoop &, uint32_t) {
+    uint64_t expirations = 0;
+    if (read(fd_, &expirations, sizeof(expirations)) == sizeof(expirations)) {
+        monitor_.on_lifecycle_tick();
+    }
+}
+
+AppMonitor::LifecycleHandler::~LifecycleHandler() {
+    if (fd_ >= 0) close(fd_);
 }
 
 // --- SocketHandler Method Implementations ---
@@ -574,11 +933,6 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
                 {full_msg.data, (size_t) full_msg.length});
             monitor_.update_status();
             break;
-        case SYSTEM_SERVER_STARTED:
-            LOGV("system server started, module.prop updated");
-            clear_pending_reboot();
-            monitor_.update_status();
-            break;
         default:
             LOGW("SocketHandler: ignoring unknown command %d", full_msg.cmd);
             break;
@@ -702,6 +1056,10 @@ void AppMonitor::SigChldHandler::handleChildEvent(int pid, int &status) {
     }
 
     // Role 2: Helper Daemons
+    if (monitor_.get_abi_manager().handle_injector_exit_if_match(pid, status)) {
+        return;
+    }
+
     // Check if this is one of our own zygiskd daemon instances exiting.
     if (monitor_.get_abi_manager().handle_daemon_exit_if_match(pid, status)) {
         return;
@@ -713,7 +1071,7 @@ void AppMonitor::SigChldHandler::handleChildEvent(int pid, int &status) {
     if (process_.count(pid)) {
         handleTracedProcess(pid, status);
     } else {
-        handleNewProcess(pid);
+        handleNewProcess(pid, status);
     }
 }
 
@@ -736,9 +1094,25 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
     }
     // Case 2: Init has paused in response to our PTRACE_INTERRUPT stop request.
     else if (pid == 1 && stopped_with(status, SIGTRAP, PTRACE_EVENT_STOP) &&
-             monitor_.get_tracing_state() == STOPPING) {
+             monitor_.is_steady_detach_pending()) {
+        LOGI("init process safely paused, entering steady state");
+        if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) {
+            PLOGE("detach init failed");
+            if (ptrace(PTRACE_CONT, 1, 0, 0) == -1) PLOGE("resume init after detach failure");
+            monitor_.notify_steady_detach_failed();
+            return;
+        }
+        monitor_.notify_steady_detached();
+        return;
+    } else if (pid == 1 && stopped_with(status, SIGTRAP, PTRACE_EVENT_STOP) &&
+               monitor_.get_tracing_state() == STOPPING) {
         LOGI("init process safely paused, detaching");
-        if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("detach init failed");
+        if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) {
+            PLOGE("detach init failed");
+            if (ptrace(PTRACE_CONT, 1, 0, 0) == -1) PLOGE("resume init after detach failure");
+            monitor_.notify_stop_detach_failed();
+            return;
+        }
         monitor_.notify_init_detached();
         return;
     }
@@ -785,17 +1159,47 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
 /**
  * @brief Registers and prepares a newly discovered process for execve tracking.
  */
-void AppMonitor::SigChldHandler::handleNewProcess(int pid) {
+void AppMonitor::SigChldHandler::handleNewProcess(int pid, int status) {
+    // The kernel can report a forked child that has already exited before we handle its
+    // auto-attach stop. Such a pid has no exec event left to deliver, and keeping it in
+    // `process_` would block steady-state detach for the rest of the boot.
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        LOGW("new process %d exited before its attach stop: %s", pid,
+             parse_status(status).c_str());
+        return;
+    }
     LOGV("new process %d discovered and attached", pid);
     process_.emplace(pid);
 
     // Instruct the kernel to stop this process and notify us when it calls execve().
     if (ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEEXEC) == -1) {
+        const int error = errno;
         PLOGE("set PTRACE_O_TRACEEXEC on new process %d", pid);
+        process_.erase(pid);
+        if (error != ESRCH) {
+            if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1 && errno != ESRCH) {
+                PLOGE("detach new process %d after PTRACE_SETOPTIONS failed", pid);
+                if (ptrace(PTRACE_CONT, pid, 0, 0) == -1 && errno != ESRCH) {
+                    PLOGE("resume new process %d after detach failed", pid);
+                }
+            }
+        }
+        return;
     }
 
     // Always resume the process.
     ptrace(PTRACE_CONT, pid, 0, 0);
+}
+
+void AppMonitor::SigChldHandler::prune_dead_candidates() {
+    for (auto it = process_.begin(); it != process_.end();) {
+        if (kill(*it, 0) == -1 && errno == ESRCH) {
+            LOGW("dropping candidate %d: the process is already gone", *it);
+            it = process_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 /**
@@ -820,7 +1224,18 @@ void AppMonitor::SigChldHandler::handleTracedProcess(int pid, int &status) {
 
         // Safely apply the execve trap now that the process is guaranteed stopped and reaped.
         if (ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEEXEC) == -1) {
+            const int error = errno;
             PLOGE("set PTRACE_O_TRACEEXEC on process %d", pid);
+            process_.erase(pid);
+            if (error != ESRCH) {
+                if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1 && errno != ESRCH) {
+                    PLOGE("detach process %d after PTRACE_SETOPTIONS failed", pid);
+                    if (ptrace(PTRACE_CONT, pid, 0, 0) == -1 && errno != ESRCH) {
+                        PLOGE("resume process %d after detach failed", pid);
+                    }
+                }
+            }
+            return;
         }
 
         ptrace(PTRACE_CONT, pid, 0, 0);
@@ -869,6 +1284,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
         if (program.find("stub_zygote") != std::string::npos) {
             LOGI("detected stub zygote at %d, promoting to parent monitor", pid);
             stub_processes_.insert(pid);
+            monitor_.track_steady_pid(pid);
 
             // Upgrade tracing options to catch when it forks the real zygote.
             ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC);
@@ -923,6 +1339,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
                 if (result == native_zygote_cleanup_result::CLEAN) {
                     native_zygote_failures_ = 0;
                     monitor_.set_native_zygote_status("clean");
+                    monitor_.note_injection_activity();
                     if (!mark_native_cleanup_handled_for_boot(pid)) {
                         LOGW("native zygote: clean session completed, but the boot marker was not written");
                     }
@@ -937,6 +1354,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
                     handle_native_zygote_failure();
                 }
             }
+            monitor_.track_steady_pid(pid);
             handled = true;
             break;
         }
@@ -964,6 +1382,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
             }
 
             // Fork and execute the external injector daemon.
+            monitor_.get_abi_manager().expect_zygote_injection(pid);
             const pid_t p = fork_dont_care();
             if (p == 0) {
                 execl(tracer, basename(tracer), "trace", std::to_string(pid).c_str(), "--spawn",
@@ -976,6 +1395,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
                 _exit(1);
             } else if (p == -1) {
                 PLOGE("fork injector daemon");
+                monitor_.get_abi_manager().cancel_zygote_injection(pid);
                 kill(pid, SIGCONT);
             }
 

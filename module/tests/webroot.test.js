@@ -115,28 +115,50 @@ test("a zygote that needs restart is a warning, not unknown", () => {
   assert.equal(context.overallTone(status), "warn");
 });
 
-test("a pending reboot is surfaced as a warning", () => {
+test("legacy hot-install status is ignored", () => {
   const { context } = loadScript("script.js");
   const status = context.parseStatusProp(
-    "\tmonitor: \t😋 tracing\n" +
+    "\tmonitor: \t😋 tracing (init detached)\n" +
       "\tzygote64:\t😋 injected\n" +
       "\tdaemon64:\t😋 running\n" +
       "\tpending_reboot:\t⚠️ reboot required\n",
   );
-  assert.equal(status.pending_reboot, "reboot required");
+  assert.equal(status.pending_reboot, undefined);
+  assert.equal(context.overallTone(status), "ok");
+});
+
+test("a reattach retry is a warning", () => {
+  const { context } = loadScript("script.js");
+  const status = context.parseStatusProp(
+    "\tmonitor: \t⚠️ tracing (init detached; reattach pending)\n" +
+      "\tzygote64:\t😋 injected\n" +
+      "\tdaemon64:\t😋 running\n",
+  );
+  assert.equal(context.normalizeStatus(status.monitor), "unclean");
   assert.equal(context.overallTone(status), "warn");
 });
 
-test("a restart that is still in progress is a warning", () => {
+test("a failed zygote restart is surfaced as a warning", () => {
   const { context } = loadScript("script.js");
   const status = context.parseStatusProp(
-    "\tmonitor: \t😋 tracing\n" +
+    "\tmonitor: \t😋 tracing (init detached)\n" +
       "\tzygote64:\t😋 injected\n" +
       "\tdaemon64:\t😋 running\n" +
-      "\tpending_reboot:\t⚠️ zygote restart pending\n",
+      "\trestart:\tzygote start failed\n",
   );
-  assert.equal(context.normalizeStatus(status.pending_reboot), "unclean");
+  assert.equal(status.restart, "zygote start failed");
   assert.equal(context.overallTone(status), "warn");
+});
+
+test("a completed zygote restart does not turn the status red", () => {
+  const { context } = loadScript("script.js");
+  const status = context.parseStatusProp(
+    "\tmonitor: \t😋 tracing (init detached)\n" +
+      "\tzygote64:\t😋 injected\n" +
+      "\tdaemon64:\t😋 running\n" +
+      "\trestart:\tsucceeded: zygote restarted\n",
+  );
+  assert.equal(context.overallTone(status), "ok");
 });
 
 test("status command uses the configured work directory and module id", () => {

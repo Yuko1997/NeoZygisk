@@ -9,7 +9,6 @@
 enum class Stage {
     PostFsData,
     Service,
-    HotInstall,
     LateLoad,
 };
 

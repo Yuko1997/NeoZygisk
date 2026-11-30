@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -125,6 +126,20 @@ public:
     /// The result is what the caller over the control socket is answered with.
     RearmResult request_rearm(bool ignore_disable);
     void notify_init_detached();
+    void notify_stop_detach_failed();
+
+    /// Leaves init untraced once every zygote it forks for this boot has been injected.
+    /// The monitor keeps watching those processes and re-seizes init when one of them dies,
+    /// so a zygote restart is still caught without holding a permanent TracerPid on init.
+    void notify_steady_detached();
+    void notify_steady_detach_failed();
+    void on_lifecycle_tick();
+    void note_injection_activity();
+    void notify_injection_failed();
+    void track_steady_pid(pid_t pid);
+    bool is_init_attached() const;
+    bool is_steady_detach_pending() const;
+    bool is_steady_attach_retry() const;
     void set_native_zygote_status(const std::string &status);
 
     // Public Accessors for owned components
@@ -158,10 +173,20 @@ private:
         void HandleEvent(EventLoop &, uint32_t) override;
         ~SigChldHandler() override;
 
+        /// True while a forked child is still waiting for its exec event. Init must stay
+        /// attached until these are resolved: they may be the zygote the monitor started for.
+        bool has_pending_candidates() const { return !process_.empty(); }
+
+        /// Drops candidates whose process is already gone. An auto-attached child can exit
+        /// before its first stop event is handled, and a pid kept past that point would make
+        /// `has_pending_candidates()` true for the rest of the boot.
+        void prune_dead_candidates();
+        bool native_fallback_active() const { return native_zygote_fallback_; }
+
     private:
         void handleChildEvent(int pid, int &status);
         void handleParentEvent(int pid, int &status);
-        void handleNewProcess(int pid);
+        void handleNewProcess(int pid, int status);
         void handleTracedProcess(int pid, int &status);
 
         // returns true if process was promoted/injected, false if it should be detached
@@ -178,17 +203,38 @@ private:
         void handle_native_zygote_failure();
     };
 
+    /// Drives the low-frequency checks the monitor needs after it stops tracing init: when
+    /// the boot-time injection has settled, and whether a watched process has gone away.
+    class LifecycleHandler : public EventHandler {
+    public:
+        explicit LifecycleHandler(AppMonitor &monitor) : monitor_(monitor) {}
+        bool Init();
+        int GetFd() override;
+        void HandleEvent(EventLoop &, uint32_t) override;
+        void SetInterval(int milliseconds);
+        ~LifecycleHandler() override;
+
+    private:
+        AppMonitor &monitor_;
+        int fd_ = -1;
+    };
+
     void set_tracing_state(TracingState state);
     void write_monitor_status_section(std::string &status_text);
     void write_abi_status_section(std::string &status_text, std::string &daemon_detail,
                                   const Status &daemon_status, bool include_daemon_detail);
     void write_native_status_section(std::string &status_text);
+    bool steady_detach_ready(long long now_ms) const;
+    bool check_steady_watch(long long now_ms);
+    bool retry_steady_tracking();
+    void scan_steady_state(long long now_ms);
 
     // Owned Components (Declaration order must match initializer list)
     EventLoop event_loop_;
     SocketHandler socket_handler_;
     SigChldHandler ptrace_handler_;
     ZygoteAbiManager zygote_;
+    LifecycleHandler lifecycle_handler_;
 
     // Private State
     TracingState tracing_state_;
@@ -200,4 +246,18 @@ private:
     std::string metadata_section_;
     std::string description_;
     std::string native_zygote_status_;
+    struct SteadyProcess {
+        unsigned long long start_time = 0;
+        int probe_failures = 0;
+        long long last_probe_warning_ms = 0;
+    };
+    bool init_attached_ = true;
+    bool steady_detach_pending_ = false;
+    bool steady_attach_retry_ = false;
+    long long detach_not_before_ms_ = 0;
+    long long steady_rearm_at_ms_ = 0;
+    long long steady_next_scan_ms_ = 0;
+    int steady_rearm_attempts_ = 0;
+    std::map<pid_t, SteadyProcess> steady_watch_;
+    std::set<pid_t> steady_track_retry_;
 };

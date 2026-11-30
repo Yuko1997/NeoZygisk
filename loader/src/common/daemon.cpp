@@ -153,17 +153,6 @@ void ZygoteRestart() {
     }
 }
 
-void SystemServerStarted() {
-    UniqueFd fd = Connect(1);
-    if (fd == -1) {
-        PLOGE("report system server started");
-    } else {
-        if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::SystemServerStarted)) {
-            PLOGE("report system server started");
-        }
-    }
-}
-
 bool RefreshModules(bool ignore_disable) {
     // Same retry budget as PingHeartbeat: a rearm can reach here immediately after the
     // monitor forked the daemon, before it has bound its socket, and the whole point of

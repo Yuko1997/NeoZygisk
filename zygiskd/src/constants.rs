@@ -42,8 +42,6 @@ pub const ZYGOTE_INJECTED: i32 = 4;
 pub const DAEMON_SET_INFO: i32 = 5;
 /// IPC code for sending daemon error information.
 pub const DAEMON_SET_ERROR_INFO: i32 = 6;
-/// IPC code indicating that the Android system server has started.
-pub const SYSTEM_SERVER_STARTED: i32 = 7;
 
 /// Defines the set of actions that can be requested from the daemon over its main Unix socket.
 #[derive(Debug, Eq, PartialEq, TryFromPrimitive, Copy, Clone)]
@@ -57,7 +55,6 @@ pub enum DaemonSocketAction {
     RequestCompanionSocket,
     GetModuleDir,
     ZygoteRestart,
-    SystemServerStarted,
     /// Rebuild the module snapshot from disk and acknowledge with 1 (ok) or 0 (kept the
     /// previous snapshot). Must stay last to match `SocketAction` in `daemon.hpp`.
     RefreshModules,

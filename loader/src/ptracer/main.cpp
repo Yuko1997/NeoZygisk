@@ -240,7 +240,7 @@ static void print_usage(const char *tool_name) {
             "\n"
             "  stage <name> [<options>]     run a boot stage, which is what each of the\n"
             "                               module's shell entry points forwards to:\n"
-            "                               post-fs-data, service, hotinstall, late-load\n"
+            "                               post-fs-data, service, late-load\n"
             "  status [--raw]               print what the monitor and the daemon report;\n"
             "                               --raw prints only the monitor-owned status\n"
             "  monitor                      trace init and inject every zygote it forks\n"

@@ -102,19 +102,7 @@
  * every process in u:r:ksu:s0 and to every holder of a [ksu_driver] or [ksu_fdwrapper] fd.
  *
  *
- * Case 4: a hot install
- *
- * A module asks for one from customize.sh with MODULE_HOT_INSTALL_REQUEST and
- * MODULE_HOT_RUN_SCRIPT. ksud moves the staged directory over the live one, applies its
- * sepolicy.rule, enters init's mount namespace, and runs the named script with a 30 second
- * deadline, stdin closed and SIGPIPE ignored. Its own comment records what does not happen:
- * partition mounts, system.prop and post-fs-data wait for the next boot (hot_install.rs).
- * installer.sh clears the live directory's `disable` and `remove` markers before the swap, so
- * an install re-enables a module the user had turned off, and the swapped-in directory carries
- * no marker of its own.
- *
- *
- * Case 5: a direct invocation of late-load.sh, with no framework present
+ * Case 4: a direct invocation of late-load.sh, with no framework present
  *
  * Nothing above runs. No framework sets KSU, APATCH or KSU_LATE_LOAD in the environment, no
  * module's boot scripts have run on that boot, and nothing will mount the module set or reach
@@ -201,6 +189,8 @@ constexpr const char *kFileContext = "u:object_r:system_file:s0";
 constexpr const char *kSocketContext = "u:object_r:zygisk_file:s0";
 constexpr const char *kEnforcePath = "/sys/fs/selinux/enforce";
 constexpr const char *kContextPath = "/sys/fs/selinux/context";
+constexpr const char *kBootIdPath = "/proc/sys/kernel/random/boot_id";
+constexpr const char *kRestartResultName = "restart-result";
 
 // The stage every line is tagged with: a late load runs three of them in turn.
 const char *g_stage = "stage";
@@ -252,6 +242,73 @@ bool on_path(const char *name) {
 bool caller_fans_out() { return getenv("KSU") != nullptr || getenv("APATCH") != nullptr; }
 
 bool exists(const std::string &path) { return access(path.c_str(), F_OK) == 0; }
+
+std::string read_bounded_text(const std::string &path, size_t limit = 512) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd == -1) return {};
+    std::string text(limit, '\0');
+    ssize_t bytes;
+    do {
+        bytes = read(fd, text.data(), text.size());
+    } while (bytes == -1 && errno == EINTR);
+    close(fd);
+    if (bytes <= 0) return {};
+    text.resize(static_cast<size_t>(bytes));
+    while (!text.empty() &&
+           (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
+        text.pop_back();
+    }
+    return text;
+}
+
+std::string current_boot_id() { return read_bounded_text(kBootIdPath, 128); }
+
+bool write_restart_result(const char *state, const char *detail) {
+    const std::string boot_id = current_boot_id();
+    if (boot_id.empty()) {
+        LOGE("cannot read the boot ID for the zygote restart result");
+        return false;
+    }
+
+    std::string why = detail != nullptr ? detail : "";
+    for (char &ch : why) {
+        if (ch == '\n' || ch == '\r') ch = ' ';
+    }
+    const std::string path = zygiskd::GetTmpPath() + "/" + kRestartResultName;
+    const std::string temp = path + ".tmp." + std::to_string(getpid());
+    const std::string content =
+            boot_id + "\n" + (state != nullptr ? state : "unknown") + "\n" + why + "\n";
+    const int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd == -1) {
+        PLOGE("write zygote restart result");
+        return false;
+    }
+    const ssize_t bytes = write(fd, content.data(), content.size());
+    const bool synced = fsync(fd) == 0;
+    close(fd);
+    if (bytes != static_cast<ssize_t>(content.size()) || !synced ||
+        rename(temp.c_str(), path.c_str()) == -1) {
+        unlink(temp.c_str());
+        LOGE("could not publish the zygote restart result");
+        return false;
+    }
+    return true;
+}
+
+bool read_restart_result(std::string *state, std::string *detail) {
+    const std::string boot_id = current_boot_id();
+    if (boot_id.empty()) return false;
+    const std::string content =
+            read_bounded_text(zygiskd::GetTmpPath() + "/" + kRestartResultName, 512);
+    const auto first = content.find('\n');
+    if (first == std::string::npos || content.substr(0, first) != boot_id) return false;
+    const auto second = content.find('\n', first + 1);
+    const size_t state_length =
+            second == std::string::npos ? std::string::npos : second - first - 1;
+    *state = content.substr(first + 1, state_length);
+    *detail = second == std::string::npos ? "" : content.substr(second + 1);
+    return !state->empty();
+}
 
 /// The marker a manager writes when the user turns NeoZygisk off. Every framework's own
 /// fan-out leaves a module carrying it out of every stage.
@@ -476,13 +533,12 @@ bool start_monitor() {
     return true;
 }
 
-/// Only one process may trace init, and the old monitor's attachment outlives its control
-/// socket, so wait for init to be untraced rather than for the socket to close.
+/// Only one process may own the control socket, and a monitor that entered steady state no
+/// longer traces init. Wait for both the socket and the attachment: either one alone can
+/// outlive the other while the old monitor is still winding down.
 bool stop_monitor() {
     if (!monitor_is_running()) {
         SAY("no monitor owns the control socket");
-        if (get_tracer_pid(1) <= 0) return true;
-        WARN("init is still traced without a control socket; waiting for the tracer to go");
     } else {
         if (!send_control_command(EXIT)) return false;
     }
@@ -490,13 +546,14 @@ bool stop_monitor() {
     constexpr int kAttempts = 50;
     constexpr useconds_t kDelayUs = 200 * 1000;
     for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        if (get_tracer_pid(1) <= 0) {
+        if (!monitor_is_running() && get_tracer_pid(1) <= 0) {
             SAY("the previous monitor is gone");
             return true;
         }
         usleep(kDelayUs);
     }
-    WARN("the previous monitor is still tracing init");
+    WARN("the previous monitor is still running%s",
+         get_tracer_pid(1) > 0 ? " and tracing init" : "");
     return false;
 }
 
@@ -511,38 +568,38 @@ bool command_succeeded(int status) {
 /// Our workaround for a zygote we cannot fix in place: the unhook path runs on a forked
 /// child's main thread, where a fork landing on a half-restored JNI table crash-loops, and
 /// we neither unload nor re-enter a library that is already mapped. The worker is detached
-/// from the stage and records failures in the persistent marker, since a framework shutdown
-/// may also take down the process that requested this restart.
-bool restart_zygote(bool wait_for_system_server) {
-    if (!write_pending_reboot(pending_reboot_state::RESTART_PENDING,
-                              "waiting for zygote restart")) {
-        return false;
+/// from the stage because a framework shutdown may also take down the process that requested
+/// this restart.
+bool restart_zygote() {
+    if (!write_restart_result("pending", "zygote restart scheduled")) {
+        WARN("could not record that a zygote restart is pending");
     }
 
     const pid_t worker = fork();
     if (worker == -1) {
         PLOGE("fork zygote restart worker");
-        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
-                             "could not start the zygote restart worker");
+        write_restart_result("failed", "could not start the zygote restart worker");
         return false;
     }
     if (worker == 0) {
         detach_stdio();
-        if (!command_succeeded(run_wait("/system/bin/stop", "stop"))) {
-            write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED, "zygote stop failed");
-            _exit(1);
-        }
+        const bool stopped = command_succeeded(run_wait("/system/bin/stop", "stop"));
 
         bool started = false;
         for (int attempt = 0; attempt < 2 && !started; attempt++) {
             started = command_succeeded(run_wait("/system/bin/start", "start"));
         }
-        if (!started) {
-            write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED, "zygote start failed");
-            _exit(1);
+        const char *state = stopped && started ? "succeeded" : "failed";
+        const char *detail = "zygote restarted";
+        if (!stopped && !started) {
+            detail = "zygote stop and start failed";
+        } else if (!stopped) {
+            detail = "zygote stop failed";
+        } else if (!started) {
+            detail = "zygote start failed";
         }
-        if (!wait_for_system_server) clear_pending_reboot();
-        _exit(0);
+        write_restart_result(state, detail);
+        _exit(stopped && started ? 0 : 1);
     }
     return true;
 }
@@ -597,18 +654,6 @@ void fan_out(const char *script, bool async, bool ignore_disable) {
 /// catches every zygote it forks from then on.
 bool install() { return stage_work_directory() && start_monitor(); }
 
-/// Waits for a monitor to own the control socket. The monitor initialises its ptrace handler
-/// before its socket handler, so an answer here also means init has been seized.
-bool wait_for_monitor() {
-    constexpr int kAttempts = 50;
-    constexpr useconds_t kDelayUs = 200 * 1000;
-    for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        if (monitor_is_running()) return true;
-        usleep(kDelayUs);
-    }
-    return false;
-}
-
 /// init reaches zygote-start after post-fs-data, so there is normally no zygote to inject
 /// here; a device that starts one earlier through persist.sys.zygote.early is armed by the
 /// service stage instead. The whole init command queue waits on this stage -- apd waits with
@@ -642,12 +687,7 @@ int arm_running_system(const StageOptions &options) {
         // goes instead, and everything it forked with it.
         WARN("a zygote carries our library without hooks, which only a restart clears");
         SAY("restarting zygote");
-        if (!restart_zygote(true)) {
-            write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
-                                 "could not schedule the required zygote restart");
-            return EXIT_FAILURE;
-        }
-        return EXIT_SUCCESS;
+        return restart_zygote() ? EXIT_SUCCESS : EXIT_FAILURE;
     case RearmResult::Failed:
         ERR("the monitor did not arm NeoZygisk");
         return EXIT_FAILURE;
@@ -665,79 +705,15 @@ int service(const StageOptions &options) {
     return arm_running_system(options);
 }
 
-/// ksud runs this after moving the new module directory over the live one, while the old
-/// monitor still traces init through binaries that are gone, and runs no other stage. The
-/// zygote in front of us carries the previous version of the injector and its daemon died
-/// with the old monitor, so it has to be replaced before the new module set can serve apps.
-int hot_install(const StageOptions &) {
-    if (module_disabled()) {
-        clear_pending_reboot();
-        SAY("NeoZygisk is marked disabled, leaving this system as it is");
-        return EXIT_SUCCESS;
-    }
-
-    if (!write_pending_reboot(pending_reboot_state::RESTART_PENDING, "preparing hot install")) {
-        ERR("cannot record the hot install state; leaving the running system untouched");
-        return EXIT_FAILURE;
-    }
-
-    // Starting a second monitor while the old one still traces init leaves neither in
-    // control: the new one cannot seize init and exits before it binds its socket.
-    if (!stop_monitor()) {
-        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
-                             "the previous monitor still traces init");
-        ERR("the previous monitor still traces init; reboot to finish this install");
-        return EXIT_FAILURE;
-    }
-
-    SAY("starting the new monitor");
-    if (!install()) {
-        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
-                             "the new monitor did not start");
-        return EXIT_FAILURE;
-    }
-
-    // The new monitor answering its control socket is what says this install took, so it is
-    // waited for before restarting zygote. The restart must not land before the monitor can
-    // catch the zygote it replaces. Together with the wait above this is at most 20 seconds,
-    // inside ksud's 30 second budget.
-    if (!wait_for_monitor()) {
-        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
-                             "the new monitor did not take the control socket");
-        ERR("the new monitor did not take the control socket, NeoZygisk will start on the "
-            "next boot");
-        return EXIT_FAILURE;
-    }
-
-    // The old monitor's daemon was its child and died with it. The zygote running now still
-    // carries the old injector and has no daemon left to answer it, so arming the new
-    // monitor alone leaves every later fork without modules until the zygote restarts.
-    // Restart it here for both build types; a full reboot is not needed, but apps are
-    // recreated so the new injector and daemon take over together.
-    SAY("scheduling zygote restart; completion is reported after system_server starts");
-    if (!restart_zygote(true)) {
-        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
-                             "could not schedule the hot-install zygote restart");
-        return EXIT_FAILURE;
-    }
-    return EXIT_SUCCESS;
-}
-
 int disarm() {
     bool mapped = zygote_has_library();
     if (!stop_monitor()) return EXIT_FAILURE;
     if (!mapped) {
-        clear_pending_reboot();
         SAY("no zygote carries our library, so there is nothing to drop");
         return EXIT_SUCCESS;
     }
     SAY("restarting zygote to drop the hooks it still carries");
-    if (!restart_zygote(false)) {
-        write_pending_reboot(pending_reboot_state::REBOOT_REQUIRED,
-                             "could not schedule the zygote restart that drops hooks");
-        return EXIT_FAILURE;
-    }
-    return EXIT_SUCCESS;
+    return restart_zygote() ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 /// Arms a system that is already up, whether a framework put it there or a root shell did.
@@ -783,8 +759,6 @@ static const char *name_of(Stage stage) {
         return "post-fs-data";
     case Stage::Service:
         return "service";
-    case Stage::HotInstall:
-        return "hotinstall";
     default:
         return "late-load";
     }
@@ -795,8 +769,6 @@ bool parse_stage(std::string_view name, Stage &out) {
         out = Stage::PostFsData;
     } else if (name == "service") {
         out = Stage::Service;
-    } else if (name == "hotinstall") {
-        out = Stage::HotInstall;
     } else if (name == "late-load") {
         out = Stage::LateLoad;
     } else {
@@ -810,9 +782,8 @@ int run_stage(Stage stage, const StageOptions &options) {
 
     // Magisk sets this for its module scripts when its own Zygisk is on, the one case to
     // stand down for. Our injector sets it too, in the manager app, and `su` passes a
-    // caller's environment through, so a hot install inherits it with no Magisk in sight.
-    // Magisk's set_script_env puts the directory holding its binary on PATH in the same
-    // breath as it sets this, so the two arrive together.
+    // caller's environment through. Magisk's set_script_env puts the directory holding its
+    // binary on PATH in the same breath as it sets this, so the two arrive together.
     if (getenv("ZYGISK_ENABLED") != nullptr && on_path("magisk")) {
         SAY("Magisk's own Zygisk is enabled, standing down");
         return EXIT_SUCCESS;
@@ -823,8 +794,6 @@ int run_stage(Stage stage, const StageOptions &options) {
         return post_fs_data(options);
     case Stage::Service:
         return service(options);
-    case Stage::HotInstall:
-        return hot_install(options);
     case Stage::LateLoad:
         return late_load(options);
     }
@@ -837,31 +806,28 @@ static int print_status_file(const char *name, bool header, bool pause) {
     if (file == nullptr) {
         fprintf(stderr, "error: no status at %s, NeoZygisk has not run on this boot\n",
                 path.c_str());
-        return EXIT_FAILURE;
     }
 
     if (header) printf("Status of NeoZygisk\n\n");
-    char buf[1024];
-    size_t nread;
-    while ((nread = fread(buf, 1, sizeof(buf), file)) > 0) {
-        fwrite(buf, 1, nread, stdout);
-    }
-    fclose(file);
-    const pending_reboot_status pending = read_pending_reboot();
-    if (pending.state == pending_reboot_state::STALE) {
-        clear_pending_reboot();
-    } else if (pending.state == pending_reboot_state::RESTART_PENDING ||
-               pending.state == pending_reboot_state::REBOOT_REQUIRED) {
-        const char *summary = pending.state == pending_reboot_state::RESTART_PENDING
-                                      ? "zygote restart pending"
-                                      : "reboot required";
-        if (header) {
-            printf("\n! %s: %s\n", summary, pending.reason.c_str());
-        } else {
-            printf("\tpending_reboot:\t⚠️ %s\n", summary);
+    if (file != nullptr) {
+        char buf[1024];
+        size_t nread;
+        while ((nread = fread(buf, 1, sizeof(buf), file)) > 0) {
+            fwrite(buf, 1, nread, stdout);
         }
+        fclose(file);
+    }
+
+    std::string restart_state;
+    std::string restart_detail;
+    if (read_restart_result(&restart_state, &restart_detail)) {
+        std::string summary = restart_state;
+        if (!restart_detail.empty()) summary += ": " + restart_detail;
+        printf("\trestart:\t%s\n", summary.c_str());
     }
     fflush(stdout);
+
+    if (file == nullptr) return EXIT_FAILURE;
 
     // ksud and apd are also the two whose managers run this behind an action button, which is
     // all we can detect here. The KernelSU manager keeps the output on screen once the action

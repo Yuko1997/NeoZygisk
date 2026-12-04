@@ -25,6 +25,9 @@ coverage/
 # Rust
 target/
 
+# Docs
+/docs/
+
 # Local verification and emulator artifacts
 .work/
 .emu*.log

@@ -8,7 +8,7 @@ bool can_detach(const DetachInputs &inputs) {
         return false;
     }
     if (!inputs.supported || !inputs.zygote_injected || !inputs.daemon_running) return false;
-    if (inputs.pending_candidates) return false;
+    if (inputs.pending_candidates || inputs.async_injector_pending) return false;
     return inputs.now_ms >= inputs.not_before_ms;
 }
 

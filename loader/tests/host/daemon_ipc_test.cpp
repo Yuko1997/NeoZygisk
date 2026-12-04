@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -162,6 +163,23 @@ void test_module_fallback(int listener) {
     CHECK(count_open_fds() == before + modules.size());
 }
 
+void test_refresh_timeout(int listener) {
+    section("module refresh has a bounded reply wait");
+    std::thread server([&] {
+        auto client = accept_action(listener, SocketAction::RefreshModules);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        client = UniqueFd{};
+    });
+
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(!zygiskd::RefreshModules(false));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+    CHECK(elapsed.count() >= 1500);
+    CHECK(elapsed.count() < 3500);
+    server.join();
+}
+
 }  // namespace
 
 int main() {
@@ -181,6 +199,7 @@ int main() {
     zygiskd::Init(directory);
     test_module_protocol(listener);
     test_module_fallback(listener);
+    test_refresh_timeout(listener);
     unlink(path.c_str());
     rmdir(directory);
     return test_summary("daemon_ipc_test");

@@ -70,7 +70,7 @@ enum class RearmResult : uint8_t {
     Injected,
     /// Every zygote already carried hooks this monitor's daemon confirmed.
     AlreadyHooked,
-    /// An injection the monitor started at exec is still running, and finishes on its own.
+    /// An injector is running asynchronously and finishes on its own.
     Injecting,
     /// A zygote carries our library with no hooks, which we answer with a restart rather
     /// than injecting over a mapping that is already there.

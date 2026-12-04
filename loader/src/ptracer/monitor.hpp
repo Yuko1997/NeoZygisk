@@ -140,6 +140,7 @@ public:
     bool is_init_attached() const;
     bool is_steady_detach_pending() const;
     bool is_steady_attach_retry() const;
+    bool revalidate_steady_detach();
     void set_native_zygote_status(const std::string &status);
 
     // Public Accessors for owned components

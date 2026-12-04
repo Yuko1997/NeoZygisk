@@ -26,10 +26,14 @@ public:
     const char* check_and_prepare_injection();
 
     /// Live-attach to this ABI's zygote and to system_server if they are up and not yet
-    /// hooked. Explicit rearms wait for the heartbeat; steady-state recovery starts injectors
-    /// asynchronously so the monitor event loop remains responsive. The flag reaches the
-    /// daemon's module scan, for the rearm that asked for it.
-    RearmResult rearm(bool ignore_disable, bool wait_for_injection = true);
+    /// hooked. Every injector runs asynchronously so the monitor event loop remains responsive.
+    RearmResult rearm(bool ignore_disable);
+
+    /// Terminates injectors that have exceeded their deadline. The child remains tracked until
+    /// SIGCHLD arrives, so its exit is never mistaken for a child forked by init.
+    void expire_async_injectors(long long now_ms);
+    void cancel_async_injectors();
+    bool has_async_injectors() const { return !async_injectors_.empty(); }
 
     const Status& get_status() const;
 
@@ -56,15 +60,15 @@ public:
 private:
     bool is_in_crash_loop();
 
-    /// Starts this ABI's daemon if no live one is recorded. The started flag reports whether
-    /// this call forked one, whose module snapshot is new and needs no refresh.
-    bool ensure_daemon_created(bool* started = nullptr);
+    /// Starts this ABI's daemon if no live one is recorded.
+    bool ensure_daemon_created();
 
-    /// Runs `tracer trace <pid> <mode_flag>` for one running process and waits for it.
-    /// Returns whether the injector reported hooks; the library stays mapped either way.
-    enum class AttachResult { Failed, Hooked, Started };
+    /// Runs `tracer trace <pid> <mode_flag> --refresh-modules` for one running process.
+    enum class AttachResult { Failed, Started };
     AttachResult attach_running(pid_t pid, const char* mode_flag, const char* what,
-                                bool wait_for_result);
+                                bool ignore_disable);
+    bool start_pending_system_server();
+    bool has_async_injector_for(pid_t target) const;
 
     Status status_;
     StartCounter counter;
@@ -80,7 +84,17 @@ private:
     /// Zygotes whose injector has not answered yet. An entry is consumed by the heartbeat
     /// or dropped when the injector fails.
     std::set<pid_t> injecting_;
-    std::map<pid_t, pid_t> async_injectors_;
+    enum class InjectorRole { Zygote, SystemServer };
+    struct AsyncInjector {
+        pid_t target = -1;
+        InjectorRole role = InjectorRole::Zygote;
+        bool ignore_disable = false;
+        long long deadline_ms = 0;
+        bool timed_out = false;
+    };
+    std::map<pid_t, AsyncInjector> async_injectors_;
+    pid_t pending_system_server_ = -1;
+    bool pending_system_server_ignore_disable_ = false;
 
     /// Absolute paths, resolved once from /proc/self/exe. Installing a new module ZIP can
     /// rename the live directory while the previous monitor is still running, so a relative

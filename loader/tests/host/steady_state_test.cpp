@@ -47,6 +47,9 @@ int main() {
     inputs.pending_candidates = true;
     expect(!zygisk::steady::can_detach(inputs), "pending exec candidates block detach");
     inputs = ready_inputs();
+    inputs.async_injector_pending = true;
+    expect(!zygisk::steady::can_detach(inputs), "active async injector blocks detach");
+    inputs = ready_inputs();
     inputs.now_ms = 4999;
     expect(!zygisk::steady::can_detach(inputs), "detach deadline is inclusive");
     inputs = ready_inputs();

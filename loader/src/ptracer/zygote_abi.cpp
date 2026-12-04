@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <csignal>
+#include <ctime>
 #include <cstring>
 #include <iterator>
 #include <vector>
@@ -25,27 +26,12 @@ std::string_view without_trailing_nuls(std::string_view text) {
     return text;
 }
 
-/// How long one injection may take: an unanswered heartbeat costs the injector about five
-/// seconds of retries, from inside the remote call.
-constexpr int kAttachTimeoutMs = 20 * 1000;
+constexpr long long kInjectorTimeoutMs = 20 * 1000;
 
-/// Polls rather than blocks, so a wedged tracer cannot hold the monitor's only thread for
-/// good. Returns the exit status, or -1 for a child that outlasted the wait and is left to
-/// the SIGCHLD handler.
-int wait_bounded(pid_t pid, int timeout_ms) {
-    constexpr int kStepMs = 50;
-    for (int waited = 0; waited < timeout_ms; waited += kStepMs) {
-        int status = 0;
-        pid_t done = waitpid(pid, &status, WNOHANG | __WALL);
-        if (done == pid) return status;
-        if (done == -1) {
-            PLOGE("waitpid on injector %d", pid);
-            return -1;
-        }
-        usleep(kStepMs * 1000);
-    }
-    LOGW("the injector for pid %d has not finished after %dms, leaving it to run", pid, timeout_ms);
-    return -1;
+long long monotonic_ms() {
+    struct timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<long long>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
 }
 
 /// A zygote the monitor caught at exec is parked in SIGSTOP until its injector seizes it,
@@ -133,8 +119,7 @@ bool ZygoteAbiManager::is_in_crash_loop() {
     return counter.count >= ZygoteAbiManager::CRASH_LOOP_RETRY_COUNT;
 }
 
-bool ZygoteAbiManager::ensure_daemon_created(bool* started) {
-    if (started) *started = false;
+bool ZygoteAbiManager::ensure_daemon_created() {
     if (status_.daemon_pid == -1) {
         // Nothing the previous daemon session confirmed carries over: its socket,
         // companions and module memfds went with it. Known zygote identities remain useful,
@@ -164,7 +149,6 @@ bool ZygoteAbiManager::ensure_daemon_created(bool* started) {
         status_.supported = true;
         status_.daemon_pid = pid;
         status_.daemon_running = true;
-        if (started) *started = true;
     }
     return status_.daemon_running;
 }
@@ -205,21 +189,97 @@ bool ZygoteAbiManager::handle_daemon_exit_if_match(int pid, int process_status) 
 bool ZygoteAbiManager::handle_injector_exit_if_match(int pid, int process_status) {
     const auto it = async_injectors_.find(pid);
     if (it == async_injectors_.end()) return false;
-    const pid_t target = it->second;
+    const AsyncInjector injector = it->second;
     async_injectors_.erase(it);
-    if (!WIFEXITED(process_status) || WEXITSTATUS(process_status) != TRACE_HOOKED) {
-        cancel_zygote_injection(target);
+    const bool hooked = WIFEXITED(process_status) && WEXITSTATUS(process_status) == TRACE_HOOKED;
+    if (!hooked) {
+        if (injector.role == InjectorRole::Zygote) {
+            cancel_zygote_injection(injector.target);
+        } else {
+            pending_system_server_ = injector.target;
+            pending_system_server_ignore_disable_ = injector.ignore_disable;
+        }
         monitor_.notify_injection_failed();
-        LOGW("rearm: asynchronous injector for pid %d failed: %s", target,
+        LOGW("rearm: asynchronous injector for pid %d failed: %s", injector.target,
              parse_status(process_status).c_str());
+        return true;
     }
+
+    hooked_.insert(injector.target);
+    if (injector.role == InjectorRole::Zygote) {
+        injecting_.erase(injector.target);
+        zygote_pids_.insert(injector.target);
+        status_.zygote = ZygoteState::Injected;
+        monitor_.track_steady_pid(injector.target);
+        monitor_.note_injection_activity();
+        if (monitor_.get_tracing_state() == TRACING && !start_pending_system_server()) {
+            monitor_.notify_injection_failed();
+        }
+    } else if (pending_system_server_ == injector.target) {
+        pending_system_server_ = -1;
+        pending_system_server_ignore_disable_ = false;
+    }
+    monitor_.update_status();
     return true;
+}
+
+void ZygoteAbiManager::expire_async_injectors(long long now_ms) {
+    for (auto &[pid, injector] : async_injectors_) {
+        if (injector.timed_out || now_ms < injector.deadline_ms) continue;
+        injector.timed_out = true;
+        LOGW("rearm: injector %d for pid %d exceeded %lldms; terminating it", pid,
+             injector.target, kInjectorTimeoutMs);
+        if (kill(pid, SIGTERM) == -1 && errno != ESRCH) {
+            PLOGE("terminate timed-out injector %d", pid);
+        }
+    }
+}
+
+void ZygoteAbiManager::cancel_async_injectors() {
+    for (auto &[pid, injector] : async_injectors_) {
+        if (injector.timed_out) continue;
+        injector.timed_out = true;
+        LOGI("rearm: stopping injector %d for pid %d", pid, injector.target);
+        if (kill(pid, SIGTERM) == -1 && errno != ESRCH) {
+            PLOGE("stop injector %d", pid);
+        }
+    }
+}
+
+bool ZygoteAbiManager::start_pending_system_server() {
+    if (pending_system_server_ <= 1) return true;
+    if (has_async_injector_for(pending_system_server_)) return true;
+    if (get_comm(pending_system_server_) != "system_server") {
+        LOGI("rearm: pending system_server %d is gone", pending_system_server_);
+        pending_system_server_ = -1;
+        pending_system_server_ignore_disable_ = false;
+        return true;
+    }
+
+    const pid_t target = pending_system_server_;
+    const bool ignore_disable = pending_system_server_ignore_disable_;
+    const auto attach =
+            attach_running(target, "--system_server", "system_server", ignore_disable);
+    if (attach == AttachResult::Failed) {
+        LOGW("rearm: could not start the deferred system_server injector");
+        return false;
+    }
+    pending_system_server_ = -1;
+    pending_system_server_ignore_disable_ = false;
+    return true;
+}
+
+bool ZygoteAbiManager::has_async_injector_for(pid_t target) const {
+    for (const auto &entry : async_injectors_) {
+        if (entry.second.target == target) return true;
+    }
+    return false;
 }
 
 ZygoteAbiManager::AttachResult ZygoteAbiManager::attach_running(pid_t pid,
                                                                  const char* mode_flag,
                                                                  const char* what,
-                                                                 bool wait_for_result) {
+                                                                 bool ignore_disable) {
     LOGI("rearm: attaching to running %s (pid %d)", what, pid);
     const bool is_zygote = std::string_view(mode_flag) != "--system_server";
     if (is_zygote) injecting_.insert(pid);
@@ -230,55 +290,37 @@ ZygoteAbiManager::AttachResult ZygoteAbiManager::attach_running(pid_t pid,
         return AttachResult::Failed;
     }
     if (child == 0) {
-        execl(tracer_path_.c_str(), basename(tracer_path_.c_str()), "trace",
-              std::to_string(pid).c_str(), mode_flag, nullptr);
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() == 1) _exit(TRACE_FAILED);
+        if (ignore_disable) {
+            execl(tracer_path_.c_str(), basename(tracer_path_.c_str()), "trace",
+                  std::to_string(pid).c_str(), mode_flag, "--refresh-modules",
+                  "--ignore-disable", nullptr);
+        } else {
+            execl(tracer_path_.c_str(), basename(tracer_path_.c_str()), "trace",
+                  std::to_string(pid).c_str(), mode_flag, "--refresh-modules", nullptr);
+        }
         PLOGE("exec injector for %s", what);
         // Never signal the target from this path: it is live and carrying the running
         // system, so losing injection for it is recoverable where killing it is not.
         _exit(TRACE_FAILED);
     }
 
-    if (!wait_for_result) {
-        // The lifecycle tick runs on the monitor's event-loop thread. Let the heartbeat report
-        // the result asynchronously so ptrace events and control commands keep flowing.
-        async_injectors_.emplace(child, pid);
-        return AttachResult::Started;
-    }
-
-    // The synchronous path is used by an explicit rearm command, whose caller needs the
-    // injection verdict before it returns.
-    int status = wait_bounded(child, kAttachTimeoutMs);
-    if (status == -1) {
+    AsyncInjector injector;
+    injector.target = pid;
+    injector.role = is_zygote ? InjectorRole::Zygote : InjectorRole::SystemServer;
+    injector.ignore_disable = ignore_disable;
+    injector.deadline_ms = monotonic_ms() + kInjectorTimeoutMs;
+    if (!async_injectors_.emplace(child, injector).second) {
+        LOGE("rearm: duplicate injector bookkeeping for child %d", child);
+        kill(child, SIGTERM);
         if (is_zygote) injecting_.erase(pid);
         return AttachResult::Failed;
     }
-    if (!WIFEXITED(status)) {
-        LOGE("rearm: the injector for %s (pid %d) died: %s", what, pid,
-             parse_status(status).c_str());
-        if (is_zygote) injecting_.erase(pid);
-        return AttachResult::Failed;
-    }
-    switch (WEXITSTATUS(status)) {
-    case TRACE_HOOKED:
-        if (is_zygote) injecting_.erase(pid);
-        hooked_.insert(pid);
-        if (is_zygote) {
-            zygote_pids_.insert(pid);
-            monitor_.track_steady_pid(pid);
-        }
-        return AttachResult::Hooked;
-    case TRACE_MAPPED_ONLY:
-        if (is_zygote) injecting_.erase(pid);
-        LOGE("rearm: %s (pid %d) took our library but got no hooks", what, pid);
-        return AttachResult::Failed;
-    default:
-        if (is_zygote) injecting_.erase(pid);
-        LOGE("rearm: the injector for %s (pid %d) failed", what, pid);
-        return AttachResult::Failed;
-    }
+    return AttachResult::Started;
 }
 
-RearmResult ZygoteAbiManager::rearm(bool ignore_disable, bool wait_for_injection) {
+RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
     // Every app process is a forked zygote that never execs, so the whole running system
     // reports this same executable: a zygote needs executable, argv, comm and either init
     // or stub_zygote parentage. system_server is the only forked child that is a target of
@@ -309,19 +351,9 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable, bool wait_for_injection
 
     status_.supported = true;
 
-    bool daemon_started = false;
-    if (!ensure_daemon_created(&daemon_started)) {
+    if (!ensure_daemon_created()) {
         LOGE("rearm: daemon%s is not running", abi_name_);
         return RearmResult::Failed;
-    }
-
-    // A daemon that outlived a module change still holds the previous snapshot, so have it
-    // rescan before anything is injected against it. One just forked needs none, and asking
-    // it anyway would block this thread in Connect()'s retries until it binds its socket --
-    // unless this rearm wants the disabled modules too, which its startup scan knew nothing
-    // about.
-    if ((!daemon_started || ignore_disable) && !zygiskd::RefreshModules(ignore_disable)) {
-        LOGW("rearm: daemon%s could not refresh its module snapshot", abi_name_);
     }
 
     // A pid is handed out again once the kernel wraps around, so a confirmation is kept
@@ -335,17 +367,15 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable, bool wait_for_injection
     // The mapping lasts a zygote's whole life, so it tells a bare zygote from an injected
     // one. What it cannot tell is whether that injection reached the daemon -- and we do not
     // inject over a mapping that is already there, hooks or no hooks.
-    bool armed_any = false, hooked_any = false, injecting_any = false;
+    bool hooked_any = false, injecting_any = false;
     bool zygote_needs_restart = false;
     for (auto pid : zygote_pids) {
-        if (injection_in_flight(pid)) {
+        if (injection_in_flight(pid) || has_async_injector_for(pid)) {
             LOGI("rearm: zygote (pid %d) has an injector of its own on it, leaving it alone", pid);
             injecting_any = true;
         } else if (!has_library_mapped(pid, "libzygisk.so")) {
-            const auto attach = attach_running(pid, "--standalone", "zygote", wait_for_injection);
-            if (attach == AttachResult::Hooked) {
-                armed_any = true;
-            } else if (attach == AttachResult::Started) {
+            const auto attach = attach_running(pid, "--standalone", "zygote", ignore_disable);
+            if (attach == AttachResult::Started) {
                 injecting_any = true;
             } else {
                 zygote_needs_restart = true;
@@ -359,9 +389,9 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable, bool wait_for_injection
         }
     }
 
-    status_.zygote = zygote_needs_restart        ? ZygoteState::NeedsRestart
-                     : (armed_any || hooked_any) ? ZygoteState::Injected
-                                                 : ZygoteState::NotInjected;
+    status_.zygote = zygote_needs_restart ? ZygoteState::NeedsRestart
+                     : hooked_any         ? ZygoteState::Injected
+                                          : ZygoteState::NotInjected;
     LOGI("rearm: zygote%s is %s", abi_name_, name_of(status_.zygote));
 
     // system_server is only reachable this way, being forked without an exec, where a
@@ -372,24 +402,31 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable, bool wait_for_injection
     // system_server with it. The library cannot answer this, since a normally specialized
     // system_server unmaps it on the way out.
     bool needs_restart = zygote_needs_restart;
+    if (pending_system_server_ != -1 && pending_system_server_ != system_server_pid) {
+        pending_system_server_ = -1;
+        pending_system_server_ignore_disable_ = false;
+    }
     if (system_server_pid == -1) {
         LOGI("rearm: no running system_server");
-    } else if (!armed_any && !injecting_any) {
+    } else if (injecting_any) {
+        pending_system_server_ = system_server_pid;
+        pending_system_server_ignore_disable_ = ignore_disable;
+        LOGI("rearm: deferring system_server (pid %d) until zygote injection completes",
+             system_server_pid);
+    } else if (pending_system_server_ == system_server_pid || hooked_any) {
+        if (!start_pending_system_server()) {
+            pending_system_server_ = system_server_pid;
+            pending_system_server_ignore_disable_ = ignore_disable;
+            monitor_.notify_injection_failed();
+        }
+    } else {
         LOGI("rearm: no zygote was armed here, leaving system_server (pid %d) alone",
              system_server_pid);
-    } else {
-        const auto attach =
-                attach_running(system_server_pid, "--system_server", "system_server", wait_for_injection);
-        if (attach == AttachResult::Failed) {
-            // The same bind as a zygote with no hooks, and the same way out: a zygote restart
-            // takes system_server with it.
-            needs_restart = true;
-        }
     }
 
     monitor_.update_status();
 
     if (needs_restart) return RearmResult::NeedsRestart;
-    if (armed_any) return RearmResult::Injected;
-    return hooked_any || !injecting_any ? RearmResult::AlreadyHooked : RearmResult::Injecting;
+    if (injecting_any) return RearmResult::Injecting;
+    return hooked_any ? RearmResult::AlreadyHooked : RearmResult::Injecting;
 }

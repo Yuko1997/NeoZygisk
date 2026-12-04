@@ -473,6 +473,7 @@ void AppMonitor::request_stop(std::string reason) {
     if (tracing_state_ != TRACING) return;
 
     LOGI("stop tracing requested");
+    zygote_.cancel_async_injectors();
     monitor_stop_reason_ = std::move(reason);
     steady_detach_pending_ = false;
     steady_rearm_at_ms_ = 0;
@@ -491,6 +492,7 @@ void AppMonitor::request_stop(std::string reason) {
 
 void AppMonitor::request_exit() {
     LOGI("prepare for exit ...");
+    zygote_.cancel_async_injectors();
     tracing_state_ = EXITING;
     monitor_stop_reason_ = "user requested";
     update_status();
@@ -511,12 +513,18 @@ RearmResult AppMonitor::request_rearm(bool ignore_disable) {
         request_start();
     }
 
-    auto result = zygote_.rearm(ignore_disable);
+    const auto result = zygote_.rearm(ignore_disable);
     if (result == RearmResult::Failed) {
-        request_stop("rearm failed");
+        if (steady_rearm_attempts_++ < 20) {
+            steady_rearm_at_ms_ = monotonic_ms() + 1000;
+        } else {
+            LOGW("rearm failed repeatedly; keeping init attached");
+        }
+        update_status();
         return result;
     }
 
+    steady_rearm_attempts_ = 0;
     if (result == RearmResult::Injected || result == RearmResult::AlreadyHooked ||
         result == RearmResult::Injecting) {
         note_injection_activity();
@@ -546,6 +554,17 @@ bool AppMonitor::is_steady_detach_pending() const { return steady_detach_pending
 
 bool AppMonitor::is_steady_attach_retry() const { return steady_attach_retry_; }
 
+bool AppMonitor::revalidate_steady_detach() {
+    if (!steady_detach_pending_) return false;
+    // Do not let the pending flag satisfy its own precondition while checking whether the
+    // recovery that produced it is still current.
+    steady_detach_pending_ = false;
+    if (steady_detach_ready(monotonic_ms())) return true;
+    LOGW("steady state: detach no longer safe; keeping init attached");
+    update_status();
+    return false;
+}
+
 void AppMonitor::note_injection_activity() {
     // A zygote can fork zygote_next or a second ABI's zygote right after it starts. Keep
     // init attached for a moment so those forks still receive their exec events.
@@ -555,8 +574,11 @@ void AppMonitor::note_injection_activity() {
 
 void AppMonitor::notify_injection_failed() {
     if (tracing_state_ != TRACING) return;
-    steady_rearm_at_ms_ = monotonic_ms() + 1000;
-    steady_rearm_attempts_ = 0;
+    if (steady_rearm_attempts_++ < 20) {
+        steady_rearm_at_ms_ = monotonic_ms() + 1000;
+    } else {
+        LOGW("steady state: injection failed repeatedly; keeping init attached");
+    }
     update_status();
 }
 
@@ -599,6 +621,7 @@ void AppMonitor::on_lifecycle_tick() {
     const long long now = monotonic_ms();
 
     ptrace_handler_.prune_dead_candidates();
+    zygote_.expire_async_injectors(now);
 
     if (steady_attach_retry_ && !init_attached_) {
         if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == 0) {
@@ -613,28 +636,27 @@ void AppMonitor::on_lifecycle_tick() {
     bool lost = retry_steady_tracking();
     if (check_steady_watch(now)) lost = true;
     if (lost) {
-        if (!init_attached_) {
-            // Take init back before the replacement can run un-injected. If the fork already
-            // happened, the rearm below attaches to the process that is already up.
-            request_start();
-            steady_rearm_at_ms_ = now + 1000;
-            steady_rearm_attempts_ = 0;
-            steady_next_scan_ms_ = now + 2000;
-        }
+        // Take init back before the replacement can run un-injected. If the fork already
+        // happened, the rearm below attaches to the process that is already up. A loss while
+        // init is still attached must schedule the same recovery.
+        if (!init_attached_) request_start();
+        steady_rearm_at_ms_ = now + 1000;
+        steady_rearm_attempts_ = 0;
+        steady_next_scan_ms_ = now + 1000;
         note_injection_activity();
         update_status();
     }
 
     if (steady_rearm_at_ms_ != 0 && now >= steady_rearm_at_ms_) {
         steady_rearm_at_ms_ = 0;
-        const auto result = zygote_.rearm(false, false);
+        const auto result = zygote_.rearm(false);
         update_status();
-        if (result == RearmResult::Failed) {
-            return;
-        }
-        if (result == RearmResult::NoZygote && steady_rearm_attempts_ < 20) {
-            ++steady_rearm_attempts_;
-            steady_rearm_at_ms_ = now + 1000;
+        if (result == RearmResult::Failed || result == RearmResult::NoZygote) {
+            if (steady_rearm_attempts_++ < 20) {
+                steady_rearm_at_ms_ = now + 1000;
+            } else {
+                LOGW("steady state: recovery still incomplete after repeated retries");
+            }
         } else if (result == RearmResult::NeedsRestart) {
             LOGW("steady state: a zygote carries the library without hooks");
             request_stop("zygote needs restart");
@@ -642,6 +664,13 @@ void AppMonitor::on_lifecycle_tick() {
         } else {
             steady_rearm_attempts_ = 0;
         }
+    }
+
+    if (now >= steady_next_scan_ms_ && steady_rearm_at_ms_ == 0 &&
+        !zygote_.has_async_injectors()) {
+        const long long interval = init_attached_ ? 1000 : 10000;
+        steady_next_scan_ms_ = now + interval;
+        scan_steady_state(now);
     }
 
     if (init_attached_) {
@@ -653,11 +682,6 @@ void AppMonitor::on_lifecycle_tick() {
             }
         }
         return;
-    }
-
-    if (now >= steady_next_scan_ms_) {
-        steady_next_scan_ms_ = now + 10000;
-        scan_steady_state(now);
     }
 }
 
@@ -673,6 +697,7 @@ bool AppMonitor::steady_detach_ready(long long now_ms) const {
     inputs.zygote_injected = status.zygote == ZygoteState::Injected;
     inputs.daemon_running = status.daemon_running;
     inputs.pending_candidates = ptrace_handler_.has_pending_candidates();
+    inputs.async_injector_pending = zygote_.has_async_injectors();
     inputs.now_ms = now_ms;
     inputs.not_before_ms = detach_not_before_ms_;
     return zygisk::steady::can_detach(inputs);
@@ -733,6 +758,7 @@ bool AppMonitor::retry_steady_tracking() {
 }
 
 void AppMonitor::scan_steady_state(long long now_ms) {
+    if (steady_rearm_at_ms_ != 0 || zygote_.has_async_injectors()) return;
     const auto scan = scan_steady_processes();
     // A zygote_next that starts while init is not traced cannot produce the exec event its
     // one-shot cleanup needs. Restart it once; init is traced again and catches the new one.
@@ -752,13 +778,28 @@ void AppMonitor::scan_steady_state(long long now_ms) {
 
     // Fallback for a fork that raced the re-seize. Attaching to the running zygote is what
     // rearm already does for a system that was armed late.
+    bool watched_zygote_present = false;
+    for (const pid_t pid : scan.zygotes) {
+        if (steady_watch_.count(pid) != 0) {
+            watched_zygote_present = true;
+            break;
+        }
+    }
+    if (watched_zygote_present) {
+        // A zygote can briefly leave behind a same-identity child while the original is
+        // still healthy. Treating that transient as a replacement caused a retry loop that
+        // could not inject an unrelated mount namespace. Wait for the watched instance to
+        // exit before adopting another zygote.
+        return;
+    }
+
     for (const pid_t pid : scan.zygotes) {
         if (steady_watch_.count(pid) != 0) continue;
         if (!has_library_mapped(pid, "libzygisk.so")) {
+            if (steady_rearm_attempts_ >= 20) return;
             LOGI("steady state: zygote %d is not injected; rearming", pid);
             request_start();
             steady_rearm_at_ms_ = now_ms;
-            steady_rearm_attempts_ = 0;
             return;
         }
         track_steady_pid(pid);
@@ -1095,6 +1136,12 @@ void AppMonitor::SigChldHandler::handleParentEvent(int pid, int &status) {
     // Case 2: Init has paused in response to our PTRACE_INTERRUPT stop request.
     else if (pid == 1 && stopped_with(status, SIGTRAP, PTRACE_EVENT_STOP) &&
              monitor_.is_steady_detach_pending()) {
+        if (!monitor_.revalidate_steady_detach()) {
+            if (ptrace(PTRACE_CONT, 1, 0, 0) == -1) {
+                PLOGE("resume init after cancelled steady detach");
+            }
+            return;
+        }
         LOGI("init process safely paused, entering steady state");
         if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) {
             PLOGE("detach init failed");

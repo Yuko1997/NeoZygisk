@@ -25,13 +25,15 @@ zygote，长期对 pid 1 持有 `PTRACE_SEIZE(..., PTRACE_O_TRACEFORK)`，因此
 3. 250ms/1s 的 `timerfd` 检查截止时间和条件：本 ABI 的 zygote 已 `Injected`，且没有待
    exec 的候选进程。满足后 `PTRACE_INTERRUPT(1)`，在 `PTRACE_EVENT_STOP` 上
    `PTRACE_DETACH(1)`。detach 还要求没有待执行的 rearm、没有重新附着重试、没有待补登的
-   steady watch，并且当前 daemon 仍为 running。只有 detach 成功才发布 `init detached`
-   状态；失败时恢复 init 运行，并在 1 秒后重试。
+   steady watch、没有运行中的异步 injector，并且当前 daemon 仍为 running。收到 ptrace
+   stop 后重新计算这些条件，条件失效时恢复 init 运行。只有 detach 成功才发布
+   `init detached` 状态；失败时在 1 秒后重试。
 4. 稳态只监视已完成注入的 zygote、`zygote_next` 和 stub；每 250ms 用 pid + starttime
    检查一次。任一进程消失时立即重新 `PTRACE_SEIZE(1)`，1 秒后调用现有
-   `ZygoteAbiManager::rearm()`；如果 init 已经抢到新 fork，rearm 只会看到已 hooked 的
-   zygote 并结束。
-5. 每 10 秒补一次扫描：发现没有本库映射的 zygote 就 rearm；发现未被清理标记覆盖的
+   `ZygoteAbiManager::rearm()`。所有 rearm 都在 monitor 事件循环之外异步执行；模块快照
+   刷新放在 tracer 子进程，socket 读写有 2 秒超时，injector 总时限为 20 秒。
+5. 恢复期间每秒补一次扫描，健康稳态每 10 秒扫描：发现没有本库映射的 zygote 就 rearm；
+   已有一个健康 watch 时，短暂出现的同身份额外进程不会抢先触发恢复。发现未被清理标记覆盖的
    `zygote_next` 就先重新附着 init，再重启它，让新实例的 exec 事件回到 monitor 手里。
    进入 zygote_next fallback 后扫描不再重启该进程，避免清理功能已关闭时形成
    kill/restart 循环。
@@ -73,8 +75,8 @@ watch 补登、daemon 失联和 zygote_next fallback。
 - init fork 出的子进程可能在被 `PTRACE_EVENT_STOP` 停住之前就退出。等待 exec 的候选
   集合必须丢弃这种已退出 PID，并在 lifecycle tick 中清理已经消失的候选；否则
   `has_pending_candidates()` 会永久为真，稳态 detach 永远不会发生。
-- `rearm` 最多重试 20 次（每次 1 秒）。返回 `NeedsRestart` 时把 monitor 置为停止，并保留
-  `zygote needs restart` 状态，不再无限重试。
+- `rearm` 最多重试 20 次（每次 1 秒）。暂时失败时保持 init 附着；返回 `NeedsRestart`
+  时才把 monitor 置为停止，并保留 `zygote needs restart` 状态，不再无限重试。
 - 安装器不再替换 live monitor，也不提供 `MODULE_HOT_INSTALL_REQUEST` 路径。monitor、
   daemon、injector 和模块脚本必须从下一次冷启动开始共同生效。
 

@@ -12,6 +12,7 @@ struct DetachInputs {
     bool zygote_injected = false;
     bool daemon_running = false;
     bool pending_candidates = false;
+    bool async_injector_pending = false;
     long long now_ms = 0;
     long long not_before_ms = 0;
 };

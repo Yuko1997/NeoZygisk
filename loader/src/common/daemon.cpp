@@ -316,10 +316,17 @@ void ZygoteRestart() {
 bool RefreshModules(bool ignore_disable) {
     // Same retry budget as PingHeartbeat: a rearm can reach here immediately after the
     // monitor forked the daemon, before it has bound its socket, and the whole point of
-    // this call is that nothing is injected until the snapshot is known to be current.
+    // this call is that nothing is injected until the snapshot is known to be current. The
+    // caller is an injector child, so a wedged daemon must still release it within a bound.
     UniqueFd fd = Connect(5);
     if (fd == -1) {
         PLOGE("request RefreshModules");
+        return false;
+    }
+    const timeval timeout{.tv_sec = 2, .tv_usec = 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == -1 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == -1) {
+        PLOGE("set RefreshModules timeout");
         return false;
     }
     if (!send_request(fd, SocketAction::RefreshModules, static_cast<uint8_t>(ignore_disable))) {

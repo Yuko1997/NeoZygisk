@@ -678,7 +678,7 @@ int arm_running_system(const StageOptions &options) {
         SAY("zygote is hooked already, nothing to arm");
         return EXIT_SUCCESS;
     case RearmResult::Injecting:
-        SAY("the monitor is injecting the zygote it caught on init, nothing to add");
+        SAY("the monitor is injecting the zygote asynchronously");
         return EXIT_SUCCESS;
     case RearmResult::NoZygote:
         return EXIT_SUCCESS;

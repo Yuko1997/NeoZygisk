@@ -77,8 +77,8 @@ void init_monitor() {
 static constexpr int kSendRetries = 10;
 static constexpr useconds_t kSendRetryDelayUs = 200 * 1000;
 
-// A rearm waits for each injection it makes, and an unanswered heartbeat costs five
-// seconds of that. Worth waiting for: nothing outside the monitor knows what it achieved.
+// The monitor answers once it has queued recovery. Later injection results remain visible
+// through the monitor's status and lifecycle retries.
 static constexpr int kAnswerTimeoutSec = 30;
 
 /// Sends one message on an open socket, retrying while the monitor is still coming up.
@@ -245,9 +245,11 @@ static void print_usage(const char *tool_name) {
             "                               --raw prints only the monitor-owned status\n"
             "  monitor                      trace init and inject every zygote it forks\n"
             "  ctl <start|stop|exit|rearm>  send one command to the running monitor, where\n"
-            "                               rearm also takes -i\n"
+            "                               rearm also takes -i and returns once queued\n"
             "  trace <pid> [<mode>]         inject one running process, where mode is\n"
-            "                               --spawn, --standalone or --system_server\n"
+            "                               --spawn, --standalone or --system_server.\n"
+            "                               Add --refresh-modules to rebuild the daemon's\n"
+            "                               snapshot before attaching, and optionally -i\n"
             "  version                      print the version\n"
             "  help                         print this text\n"
             "\n"
@@ -287,26 +289,39 @@ static int handle_trace(int argc, char **argv) {
     printf("preparing to trace pid %d\n", pid);
 
     TraceMode mode = TraceMode::UNKNOWN;
-
-    if (argc >= 4) {
-        const auto flag = std::string_view(argv[3]);
+    bool refresh_modules = false;
+    bool ignore_disable = false;
+    for (int i = 3; i < argc; ++i) {
+        const auto flag = std::string_view(argv[i]);
         if (flag == "--spawn"sv) {
             mode = TraceMode::SPAWN;
         } else if (flag == "--standalone"sv) {
             mode = TraceMode::STANDALONE;
         } else if (flag == "--system_server"sv) {
             mode = TraceMode::SYSTEM_SERVER;
+        } else if (flag == "--refresh-modules"sv) {
+            refresh_modules = true;
+        } else if (flag == "-i"sv || flag == "--ignore-disable"sv) {
+            ignore_disable = true;
         } else {
-            fprintf(stderr, "error: unknown flag: '%s'\n", argv[3]);
+            fprintf(stderr, "error: unknown flag: '%s'\n", argv[i]);
             print_usage(argv[0]);
             return EXIT_FAILURE;
         }
     }
 
-    g_traced_pid = pid;
     signal(SIGINT, handle_interrupt);
     signal(SIGTERM, handle_interrupt);
 
+    // The monitor starts this as a child and keeps handling ptrace and control events. Any
+    // daemon stall belongs here, within the monitor's injector deadline, rather than in the
+    // monitor's single event-loop thread.
+    if (refresh_modules && !zygiskd::RefreshModules(ignore_disable)) {
+        fprintf(stderr, "error: could not refresh the daemon module snapshot\n");
+        return TRACE_FAILED;
+    }
+
+    g_traced_pid = pid;
     const char *target = "zygote";
     if (mode == TraceMode::SPAWN) {
         printf("reporting zygote restart...\n");
@@ -360,8 +375,8 @@ static int handle_ctl(int argc, char **argv) {
     const auto action = std::string_view(argv[2]);
     printf("sending control command: '%s'\n", argv[2]);
 
-    // Rearm is the one command with something to report, and the monitor answers it once
-    // the injection it asks for is done.
+    // Rearm is the one command with something to report. The monitor answers after queuing
+    // recovery, which lets its event loop keep owning ptrace and later injector results.
     if (action == "rearm"sv) {
         bool ignore_disable = false;
         for (int i = 3; i < argc; ++i) {

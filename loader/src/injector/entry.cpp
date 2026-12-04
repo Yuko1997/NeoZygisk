@@ -21,6 +21,7 @@ int entry(void* addr, size_t size, const char* path, TraceMode mode) {
         LOGE("no daemon answered, so this process is left with no hooks at all");
         return 0;
     }
+    zygiskd::LoadCapabilities();
 
     switch (mode) {
     case TraceMode::SYSTEM_SERVER:

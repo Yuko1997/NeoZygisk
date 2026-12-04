@@ -9,17 +9,19 @@
 //! - Handling requests such as providing module libraries, querying process flags,
 //!   and managing companion processes.
 
-use crate::constants::{DaemonSocketAction, ProcessFlags, ZKSU_VERSION};
+use crate::constants::{DaemonCapabilities, DaemonSocketAction, ProcessFlags, ZKSU_VERSION};
 use crate::mount::{MountNamespace, MountNamespaceManager};
 use crate::utils::{self, UnixStreamExt};
 use crate::{constants, lp_select, root_impl};
 use anyhow::{Context as AnyhowContext, Result, bail};
 use log::{debug, error, info, trace, warn};
 use passfd::FdPassingExt;
+use rustix::io::Errno;
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use std::fs;
-use std::io::Error;
-use std::os::fd::AsRawFd;
-use std::os::fd::{OwnedFd, RawFd};
+use std::io::{Error, IoSlice, Seek, SeekFrom};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::{
@@ -27,9 +29,20 @@ use std::{
     path::Path,
     process::{Child, Command},
     sync::atomic::{AtomicBool, Ordering},
+    sync::mpsc::{self, SyncSender, TrySendError},
     sync::{Arc, Mutex, OnceLock, RwLock},
     thread,
+    time::Duration,
 };
+
+const REQUEST_WORKERS: usize = 4;
+const REQUEST_QUEUE_SIZE: usize = 128;
+const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct Request {
+    action: DaemonSocketAction,
+    stream: UnixStream,
+}
 
 /// Represents a loaded Zygisk module.
 struct Module {
@@ -180,14 +193,14 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
         pending_companions: Mutex::new(Vec::new()),
     });
     let listener = create_daemon_socket()?;
+    let requests = start_request_workers(&context)?;
 
     info!("Daemon listening on {}", DAEMON_SOCKET_PATH.get().unwrap());
 
     // Main event loop: accept and handle incoming connections.
     for stream in listener.incoming() {
         let stream = stream.context("Failed to accept incoming connection")?;
-        let context = Arc::clone(&context);
-        if let Err(e) = handle_connection(stream, context) {
+        if let Err(e) = handle_connection(stream, &context, &requests) {
             warn!("Error handling connection: {}", e);
         }
     }
@@ -195,8 +208,31 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn start_request_workers(context: &Arc<AppContext>) -> Result<SyncSender<Request>> {
+    let (sender, receiver) = mpsc::sync_channel(REQUEST_QUEUE_SIZE);
+    let receiver = Arc::new(Mutex::new(receiver));
+    for index in 0..REQUEST_WORKERS {
+        let receiver = Arc::clone(&receiver);
+        let context = Arc::clone(context);
+        thread::Builder::new()
+            .name(format!("zygiskd-ipc-{index}"))
+            .spawn(move || {
+                loop {
+                    let request = receiver.lock().unwrap().recv();
+                    let Ok(request) = request else { break };
+                    run_request(request, &context);
+                }
+            })?;
+    }
+    Ok(sender)
+}
+
 /// Handles a single incoming connection from Zygisk.
-fn handle_connection(mut stream: UnixStream, context: Arc<AppContext>) -> Result<()> {
+fn handle_connection(
+    mut stream: UnixStream,
+    context: &Arc<AppContext>,
+    requests: &SyncSender<Request>,
+) -> Result<()> {
     // Only root and system may talk to the daemon: zygote (uid 0) throughout injection and
     // the pre-specialization window, a late-injected system_server (uid 1000), and the root
     // tracer. SO_PEERCRED is recorded by the kernel at connect() time and cannot be spoofed.
@@ -232,13 +268,16 @@ fn handle_connection(mut stream: UnixStream, context: Arc<AppContext>) -> Result
         }
     };
 
+    stream.set_read_timeout(Some(REQUEST_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(REQUEST_IO_TIMEOUT))?;
     let action = stream.read_u8()?;
     let action = DaemonSocketAction::try_from(action)
         .with_context(|| format!("Invalid daemon action code: {}", action))?;
     trace!("New daemon action: {:?}", action);
 
     match action {
-        // These actions are lightweight and handled synchronously.
+        // Keep control actions in accept order. Namespace caching must complete before
+        // subsequent app requests, and refresh acknowledges the published snapshot.
         DaemonSocketAction::CacheMountNamespace => {
             let pid = stream.read_u32()? as i32;
             context
@@ -291,41 +330,60 @@ fn handle_connection(mut stream: UnixStream, context: Arc<AppContext>) -> Result
             };
             stream.write_u8(ok)?;
         }
-        // Heavier actions are spawned into a separate thread.
-        _ => {
-            thread::spawn(move || {
-                if let Err(e) = handle_threaded_action(action, stream, &context) {
-                    warn!(
-                        "Error handling daemon action '{:?}': {:?}\nBacktrace: {}",
-                        action,
-                        e,
-                        e.backtrace()
-                    );
-                }
-            });
+        DaemonSocketAction::GetCapabilities => {
+            let mut capabilities = DaemonCapabilities::BATCH_MODULES;
+            if root_impl::supports_local_ksu_flags() {
+                capabilities |= DaemonCapabilities::LOCAL_KSU_FLAGS;
+            }
+            stream.write_u32(capabilities.bits())?;
         }
+        // Companion setup and Magisk shell commands can wait for another process. Keep
+        // them separate from the pool serving module and mount descriptors.
+        DaemonSocketAction::RequestCompanionSocket => {
+            start_external_request(action, stream, context)?
+        }
+        DaemonSocketAction::GetProcessFlags if *root_impl::get() == root_impl::RootImpl::Magisk => {
+            start_external_request(action, stream, context)?;
+        }
+        DaemonSocketAction::GetProcessFlags
+        | DaemonSocketAction::ReadModules
+        | DaemonSocketAction::ReadModulesBatch
+        | DaemonSocketAction::UpdateMountNamespace
+        | DaemonSocketAction::GetModuleDir => match requests.try_send(Request { action, stream }) {
+            Ok(()) => (),
+            Err(TrySendError::Full(_)) => bail!("IPC queue full for {action:?}"),
+            Err(TrySendError::Disconnected(_)) => bail!("IPC workers stopped"),
+        },
     }
     Ok(())
 }
 
-/// Handles potentially long-running actions in a dedicated thread.
-fn handle_threaded_action(
+fn start_external_request(
     action: DaemonSocketAction,
-    mut stream: UnixStream,
-    context: &AppContext,
+    stream: UnixStream,
+    context: &Arc<AppContext>,
 ) -> Result<()> {
-    match action {
+    let context = Arc::clone(context);
+    thread::Builder::new().spawn(move || run_request(Request { action, stream }, &context))?;
+    Ok(())
+}
+
+fn run_request(Request { action, mut stream }: Request, context: &AppContext) {
+    let result = match action {
         DaemonSocketAction::GetProcessFlags => handle_get_process_flags(&mut stream),
+        DaemonSocketAction::ReadModules => handle_read_modules(&mut stream, context),
+        DaemonSocketAction::ReadModulesBatch => handle_read_modules_batch(&mut stream, context),
         DaemonSocketAction::UpdateMountNamespace => {
             handle_update_mount_namespace(&mut stream, context)
         }
-        DaemonSocketAction::ReadModules => handle_read_modules(&mut stream, context),
+        DaemonSocketAction::GetModuleDir => handle_get_module_dir(&mut stream, context),
         DaemonSocketAction::RequestCompanionSocket => {
             handle_request_companion_socket(&mut stream, context)
         }
-        DaemonSocketAction::GetModuleDir => handle_get_module_dir(&mut stream, context),
-        // Other cases are handled synchronously and won't reach here.
         _ => unreachable!(),
+    };
+    if let Err(e) = result {
+        warn!("Error handling daemon action {action:?}: {e:#}");
     }
 }
 
@@ -475,9 +533,7 @@ fn create_library_fd(so_path: &Path) -> Result<LibrarySnapshot> {
         let opts = memfd::MemfdOptions::default().allow_sealing(true);
         let memfd = opts.create("zygisk-module")?;
 
-        let mut reader = std::io::BufReader::new(&file);
-        let mut writer = memfd.as_file();
-        std::io::copy(&mut reader, &mut writer)?;
+        copy_library(&file, &memfd, before.len)?;
 
         let after = source_stamp(&file.metadata()?);
         if before != after {
@@ -509,6 +565,51 @@ fn create_library_fd(so_path: &Path) -> Result<LibrarySnapshot> {
         "module library kept changing while it was copied: {}",
         so_path.display()
     )
+}
+
+/// Copies the library into its memfd. `sendfile` keeps the data in the kernel and avoids
+/// the userspace bounce buffer that made a multi-megabyte LSPosed library dominate the
+/// daemon's scan. A source filesystem that refuses `sendfile` falls back to a plain copy
+/// rather than failing the module load.
+fn copy_library(file: &fs::File, memfd: &memfd::Memfd, len: u64) -> Result<()> {
+    let mut out = memfd.as_file();
+    let mut offset: libc::off_t = 0;
+    let mut remaining = len;
+
+    while remaining > 0 {
+        let n = unsafe {
+            libc::sendfile(
+                out.as_raw_fd(),
+                file.as_raw_fd(),
+                &mut offset,
+                usize::try_from(remaining).unwrap_or(usize::MAX),
+            )
+        };
+        if n > 0 {
+            remaining -= n as u64;
+        } else if n == 0 {
+            break;
+        } else {
+            let err = Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            warn!("sendfile failed for the module library: {}", err);
+            break;
+        }
+    }
+
+    if remaining == 0 {
+        return Ok(());
+    }
+
+    // Restart from an empty memfd: a partial sendfile would otherwise leave a prefix of
+    // the library in place and the fallback would append a second copy behind it.
+    out.set_len(0)?;
+    out.seek(SeekFrom::Start(0))?;
+    let mut reader = file;
+    std::io::copy(&mut reader, &mut out)?;
+    Ok(())
 }
 
 /// Creates and binds the main daemon Unix socket.
@@ -565,18 +666,26 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 
 fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
     let uid = stream.read_u32()? as i32;
+    let flags = compute_process_flags(uid);
+    trace!("Flags for UID {}: {:?}", uid, flags);
+    stream.write_u32(flags.bits())?;
+    Ok(())
+}
+
+fn compute_process_flags(uid: i32) -> ProcessFlags {
     let mut flags = ProcessFlags::empty();
 
     if root_impl::uid_is_manager(uid) {
         flags |= ProcessFlags::PROCESS_IS_MANAGER;
     } else {
-        if root_impl::uid_granted_root(uid) {
+        let (granted, should_umount) = root_impl::uid_access(uid);
+        if granted {
             flags |= ProcessFlags::PROCESS_GRANTED_ROOT;
         }
         // KernelSU resolves UID_SHOULD_UMOUNT through AppProfile, including
         // non_root_profile.umount_modules and allow_su. Keep this query rather
         // than reconstructing a global denylist from package state.
-        if root_impl::uid_should_umount(uid) {
+        if should_umount {
             flags |= ProcessFlags::PROCESS_ON_DENYLIST;
         }
     }
@@ -587,10 +696,7 @@ fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
         root_impl::RootImpl::Magisk => flags |= ProcessFlags::PROCESS_ROOT_IS_MAGISK,
         _ => (), // No flag for None, TooOld, or Multiple
     }
-
-    trace!("Flags for UID {}: {:?}", uid, flags);
-    stream.write_u32(flags.bits())?;
-    Ok(())
+    flags
 }
 
 fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
@@ -610,18 +716,60 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
 }
 
 fn handle_read_modules(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
-    // Every injected process comes through here, which is what keeps a companion that
-    // died between refreshes from staying a zombie for long.
-    context.reap_companions();
-    // One snapshot for the whole reply, so the count written first always matches the
-    // number of entries that follow even if a refresh lands mid-reply.
-    let modules = context.modules();
+    let modules = module_snapshot(context);
     stream.write_usize(modules.len())?;
     for module in modules.iter() {
         stream.write_string(&module.name)?;
         stream.send_fd(module.lib_fd.as_raw_fd())?;
     }
     Ok(())
+}
+
+/// One snapshot for the whole reply, so the count written first always matches the number
+/// of entries that follow even if a refresh lands mid-reply. Every injected process comes
+/// through here, which is also what keeps a dead companion from staying a zombie.
+fn module_snapshot(context: &AppContext) -> Arc<Vec<Module>> {
+    context.reap_companions();
+    context.modules()
+}
+
+fn handle_read_modules_batch(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
+    let modules = module_snapshot(context);
+    stream.write_usize(modules.len())?;
+    for module in modules.iter() {
+        stream.write_string(&module.name)?;
+    }
+    for chunk in modules.chunks(MAX_FDS_PER_MESSAGE) {
+        let mut fds = [chunk[0].lib_fd.as_fd(); MAX_FDS_PER_MESSAGE];
+        for (fd, module) in fds.iter_mut().zip(chunk) {
+            *fd = module.lib_fd.as_fd();
+        }
+        send_fd_message(stream, &fds[..chunk.len()])?;
+    }
+    Ok(())
+}
+
+/// Kernel `SCM_MAX_FD` is 253; stay well below it so one module list never has to be
+/// rejected because it grew. The loader drains one message per chunk in the same order.
+const MAX_FDS_PER_MESSAGE: usize = 64;
+
+fn send_fd_message(stream: &UnixStream, fds: &[BorrowedFd<'_>]) -> Result<()> {
+    // The loader consumes one four-byte payload with each ancillary record.
+    let payload = [0; size_of::<u32>()];
+    let iov = [IoSlice::new(&payload)];
+    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
+    let mut control = SendAncillaryBuffer::new(&mut storage);
+    if !control.push(SendAncillaryMessage::ScmRights(fds)) {
+        bail!("Module descriptor message exceeds control buffer");
+    }
+    loop {
+        match sendmsg(stream, &iov, &mut control, SendFlags::NOSIGNAL) {
+            Ok(count) if count == payload.len() => return Ok(()),
+            Ok(count) => bail!("Short module descriptor message ({count} bytes)"),
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(e).context("Failed to send module library descriptors"),
+        }
+    }
 }
 
 /// Resolves a client-supplied module index against a snapshot.
@@ -681,6 +829,10 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
 
     // Send the companion FD to the client if available.
     if let Some(sock) = companion.as_ref() {
+        // The companion receives the accepted socket itself. Its next owner controls
+        // the module protocol, including how long it can wait for application data.
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         if let Err(e) = sock.send_fd(stream.as_raw_fd()) {
             error!(
                 "Failed to send companion socket FD for module `{}`: {}",
@@ -705,4 +857,81 @@ fn handle_get_module_dir(stream: &mut UnixStream, context: &AppContext) -> Resul
     let dir = fs::File::open(dir_path)?;
     stream.send_fd(dir.as_raw_fd())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+    use std::io::IoSliceMut;
+
+    fn context(modules: Vec<Module>) -> AppContext {
+        AppContext {
+            modules: RwLock::new(Arc::new(modules)),
+            ignore_disable: AtomicBool::new(false),
+            mount_manager: Arc::new(MountNamespaceManager::new()),
+            pending_companions: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn stalled_namespace_request_leaves_another_worker_available() -> Result<()> {
+        let requests = start_request_workers(&Arc::new(context(Vec::new())))?;
+        let (_idle_client, stream) = UnixStream::pair()?;
+        stream.set_read_timeout(Some(REQUEST_IO_TIMEOUT))?;
+        requests.send(Request {
+            action: DaemonSocketAction::UpdateMountNamespace,
+            stream,
+        })?;
+
+        let (mut client, stream) = UnixStream::pair()?;
+        client.set_read_timeout(Some(Duration::from_millis(500)))?;
+        requests.send(Request {
+            action: DaemonSocketAction::ReadModulesBatch,
+            stream,
+        })?;
+        assert_eq!(client.read_usize()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_retains_snapshot_order_and_splits_at_descriptor_limit() -> Result<()> {
+        let modules = (0..=MAX_FDS_PER_MESSAGE)
+            .map(|i| -> Result<Module> {
+                let file = fs::File::open("/dev/null")?;
+                Ok(Module {
+                    name: i.to_string(),
+                    source_stamp: source_stamp(&file.metadata()?),
+                    lib_fd: file.into(),
+                    companion: Mutex::new(None),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (mut client, mut server) = UnixStream::pair()?;
+        client.set_read_timeout(Some(REQUEST_IO_TIMEOUT))?;
+        let context = context(modules);
+        let sender = thread::spawn(move || handle_read_modules_batch(&mut server, &context));
+
+        assert_eq!(client.read_usize()?, MAX_FDS_PER_MESSAGE + 1);
+        for i in 0..=MAX_FDS_PER_MESSAGE {
+            assert_eq!(client.read_string()?, i.to_string());
+        }
+        for expected in [MAX_FDS_PER_MESSAGE, 1] {
+            let mut data = [0; size_of::<u32>()];
+            let mut iov = [IoSliceMut::new(&mut data)];
+            let mut storage =
+                [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
+            let mut control = RecvAncillaryBuffer::new(&mut storage);
+            let reply = recvmsg(&client, &mut iov, &mut control, RecvFlags::WAITALL)?;
+            assert_eq!(reply.bytes, data.len());
+            let mut messages = control.drain();
+            match messages.next() {
+                Some(RecvAncillaryMessage::ScmRights(fds)) => assert_eq!(fds.count(), expected),
+                _ => panic!("missing SCM_RIGHTS"),
+            }
+            assert!(messages.next().is_none());
+        }
+        sender.join().expect("batch sender panicked")?;
+        Ok(())
+    }
 }

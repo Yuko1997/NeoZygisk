@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <cstddef>
+#include <cstring>
 
 #include "logging.hpp"
 
@@ -31,7 +32,8 @@ size_t xwrite(int fd, const void* buf, size_t count) {
     size_t write_sz = 0;
     ssize_t ret;
     do {
-        ret = write(fd, (std::byte*) buf + write_sz, count - write_sz);
+        ret = send(fd, static_cast<const std::byte*>(buf) + write_sz, count - write_sz,
+                   MSG_NOSIGNAL);
         if (ret < 0) {
             if (errno == EINTR) continue;
             PLOGE("write");
@@ -45,71 +47,60 @@ size_t xwrite(int fd, const void* buf, size_t count) {
     return write_sz;
 }
 
-ssize_t xrecvmsg(int sockfd, struct msghdr* msg, int flags) {
-    int rec = recvmsg(sockfd, msg, flags);
-    if (rec < 0) PLOGE("recvmsg");
-    return rec;
-}
+bool recv_fds(int sockfd, std::span<UniqueFd> fds) {
+    if (fds.empty() || fds.size() > kMaxFdsPerMessage) return false;
 
-void* recv_fds(int sockfd, char* cmsgbuf, size_t bufsz, int cnt) {
-    // Create a throwaway buffer.
-    // It must match the size Rust sends (sizeof(int) = 4 bytes).
-    int dummy_data;
-
-    iovec iov = {
-        .iov_base = &dummy_data,
-        .iov_len = sizeof(dummy_data),
-    };
-    msghdr msg = {.msg_name = nullptr,
-                  .msg_namelen = 0,
-                  .msg_iov = &iov,
-                  .msg_iovlen = 1,
-                  .msg_control = cmsgbuf,
-                  .msg_controllen = bufsz,
-                  .msg_flags = 0};
-
-    ssize_t rec = xrecvmsg(sockfd, &msg, MSG_WAITALL);
-
-    // --- IO Failed or Stream Desync ---
-    if (rec != sizeof(dummy_data)) {
-        PLOGE("recv_fds: IO failure. Read %zd bytes, expected %zu", rec, sizeof(dummy_data));
+    uint32_t payload;
+    iovec iov{.iov_base = &payload, .iov_len = sizeof(payload)};
+    alignas(cmsghdr) std::byte control[CMSG_SPACE(kMaxFdsPerMessage * sizeof(int))];
+    const size_t control_capacity = CMSG_SPACE(fds.size() * sizeof(int));
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    ssize_t received;
+    do {
+        msg.msg_controllen = control_capacity;
+        msg.msg_flags = 0;
+        received = recvmsg(sockfd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+    } while (received < 0 && errno == EINTR);
+    if (received < 0) {
+        PLOGE("recvmsg");
+        return false;
     }
 
-    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-
-    // --- No headers received ---
-    if (cmsg == nullptr) {
-        // MSG_CTRUNC tells the two cases apart: the peer attached descriptors and the
-        // kernel refused to install them, typically an SELinux denial on the file being
-        // passed, versus the peer having attached none at all.
-        LOGE("recv_fds: No control headers received. msg_controllen=%zu, %s",
-             (size_t) msg.msg_controllen,
-             (msg.msg_flags & MSG_CTRUNC) ? "the kernel dropped the descriptors"
-                                          : "the peer attached none");
-        return nullptr;
+    // The kernel may install a subset of the FDs even when it reports MSG_CTRUNC.
+    // Own every descriptor it delivered before deciding whether to accept the record.
+    size_t count = 0;
+    bool valid = received == static_cast<ssize_t>(sizeof(payload)) && !(msg.msg_flags & MSG_CTRUNC);
+    for (auto* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        const size_t offset = reinterpret_cast<const std::byte*>(cmsg) - control;
+        if (cmsg->cmsg_len < CMSG_LEN(0) || cmsg->cmsg_len > msg.msg_controllen - offset) {
+            valid = false;
+            break;
+        }
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+            valid = false;
+            continue;
+        }
+        const size_t length = cmsg->cmsg_len - CMSG_LEN(0);
+        if (length % sizeof(int) != 0) valid = false;
+        for (size_t i = 0; i < length / sizeof(int); ++i) {
+            int fd;
+            memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(fd), sizeof(fd));
+            UniqueFd owned(fd);
+            if (count < fds.size()) fds[count] = std::move(owned);
+            ++count;
+        }
     }
 
-    // Check msg_controllen <= bufsz
-    if (msg.msg_controllen != bufsz) {
-        LOGW("recv_fds: Size mismatch. Buffer capacity: %zu, Received len: %zu", bufsz,
-             (size_t) msg.msg_controllen);
+    if (!valid || count != fds.size()) {
+        for (size_t i = 0; i < count && i < fds.size(); ++i) fds[i] = UniqueFd{};
+        LOGE("recv_fds: %zu/%zu descriptors, %zd/%zu data bytes, control truncated: %s",
+             count, fds.size(), received, sizeof(payload), (msg.msg_flags & MSG_CTRUNC) ? "yes" : "no");
+        return false;
     }
-
-    // Check Header Length Field
-    size_t expected_cmsg_len = CMSG_LEN(sizeof(int) * cnt);
-    if (cmsg->cmsg_len != expected_cmsg_len) {
-        LOGW("recv_fds: CMSG header len mismatch. Header says: %zu, Calculated: %zu (cnt=%d)",
-             (size_t) cmsg->cmsg_len, expected_cmsg_len, cnt);
-    }
-
-    // Check Protocol details
-    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
-        LOGW("recv_fds: Protocol mismatch. Level: %d (exp %d), Type: %d (exp %d)", cmsg->cmsg_level,
-             SOL_SOCKET, cmsg->cmsg_type, SCM_RIGHTS);
-    }
-
-    // Return data anyway so we can see if the FD is valid
-    return CMSG_DATA(cmsg);
+    return true;
 }
 
 template <typename T>
@@ -148,13 +139,7 @@ bool write_string(int fd, std::string_view str) {
 }
 
 int recv_fd(int sockfd) {
-    char cmsgbuf[CMSG_SPACE(sizeof(int))];
-
-    void* data = recv_fds(sockfd, cmsgbuf, sizeof(cmsgbuf), 1);
-    if (data == nullptr) return -1;
-
-    int result;
-    memcpy(&result, data, sizeof(int));
-    return result;
+    UniqueFd fd;
+    return recv_fds(sockfd, std::span(&fd, 1)) ? fd.release() : -1;
 }
 }  // namespace socket_utils

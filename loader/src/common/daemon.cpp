@@ -1,41 +1,131 @@
 #include "daemon.hpp"
 
+#include <fcntl.h>
 #include <linux/un.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <optional>
+
+#include "api.hpp"
 #include "logging.hpp"
 #include "socket_utils.hpp"
 
 namespace zygiskd {
 static std::string TMP_PATH;
+static pid_t g_loader_pid = -1;
 
-void Init(const char *path) { TMP_PATH = path; }
+namespace {
+
+// GetCapabilities replies with this mask. The injector writes it before installing
+// hooks, so zygote children inherit an immutable copy without opening any driver FD.
+constexpr uint32_t kCapabilityBatchModules = 1u << 0;
+constexpr uint32_t kCapabilityLocalKsuFlags = 1u << 1;
+std::atomic<uint32_t> daemon_capabilities{0};
+
+template <typename T>
+bool send_request(int fd, SocketAction action, T argument) {
+    std::array<uint8_t, 1 + sizeof(argument)> request;
+    request[0] = static_cast<uint8_t>(action);
+    memcpy(request.data() + 1, &argument, sizeof(argument));
+    return socket_utils::xwrite(fd, request.data(), request.size()) == request.size();
+}
+
+constexpr uint32_t kKsuInstallMagic1 = 0xDEADBEEF;
+constexpr uint32_t kKsuInstallMagic2 = 0xCAFEBABE;
+constexpr unsigned long kKsuIoctlUidGrantedRoot = 0xC0004B08;
+constexpr unsigned long kKsuIoctlUidShouldUmount = 0xC0004B09;
+constexpr unsigned long kKsuIoctlGetManagerUid = 0x80004B0A;
+
+struct KsuUidGrantedRootCmd {
+    uint32_t uid;
+    uint8_t granted;
+};
+
+struct KsuUidShouldUmountCmd {
+    uint32_t uid;
+    uint8_t should_umount;
+};
+
+struct KsuGetManagerUidCmd {
+    uint32_t uid;
+};
+
+bool ksu_ioctl(int fd, unsigned long request, void *arg) {
+    return ioctl(fd, request, arg) >= 0;
+}
+
+// The daemon has already selected the modern KernelSU backend. Keep the handle scoped
+// to the child query: a driver FD in the parent breaks Android's FileDescriptorTable.
+std::optional<uint32_t> query_ksu_flags(uid_t uid) {
+    int driver_fd = -1;
+    // KernelSU returns the descriptor through the fourth argument. The syscall itself may
+    // report an error even when the descriptor was installed, so only `fd` is meaningful.
+    syscall(SYS_reboot, kKsuInstallMagic1, kKsuInstallMagic2, 0, &driver_fd);
+    if (driver_fd < 0) return std::nullopt;
+    UniqueFd fd(driver_fd);
+
+    KsuGetManagerUidCmd manager{};
+    if (!ksu_ioctl(fd, kKsuIoctlGetManagerUid, &manager)) return std::nullopt;
+    if (uid == manager.uid) return kProcessRootIsKsu | kProcessIsManager;
+
+    KsuUidGrantedRootCmd granted{uid, 0};
+    KsuUidShouldUmountCmd umount{uid, 0};
+    if (!ksu_ioctl(fd, kKsuIoctlUidGrantedRoot, &granted) ||
+        !ksu_ioctl(fd, kKsuIoctlUidShouldUmount, &umount)) {
+        return std::nullopt;
+    }
+    uint32_t flags = kProcessRootIsKsu;
+    if (granted.granted != 0) flags |= zygisk::StateFlag::PROCESS_GRANTED_ROOT;
+    if (umount.should_umount != 0) flags |= zygisk::StateFlag::PROCESS_ON_DENYLIST;
+    return flags;
+}
+
+}  // namespace
+
+void Init(const char *path) {
+    TMP_PATH = path;
+    g_loader_pid = getpid();
+    daemon_capabilities.store(0, std::memory_order_relaxed);
+}
 
 std::string GetTmpPath() { return TMP_PATH; }
 
-int Connect(uint8_t retry) {
-    int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+static int connect_daemon(uint8_t retry, int flags) {
+    UniqueFd fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | flags, 0);
+    if (fd < 0) return -1;
     struct sockaddr_un addr{
         .sun_family = AF_UNIX,
         .sun_path = {0},
     };
     auto socket_path = GetTmpPath() + kCPSocketName;
-    strcpy(addr.sun_path, socket_path.c_str());
+    if (socket_path.size() >= sizeof(addr.sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
     socklen_t socklen = sizeof(addr);
 
     while (retry--) {
         int r = connect(fd, reinterpret_cast<struct sockaddr *>(&addr), socklen);
-        if (r == 0) return fd;
+        if (r == 0) return fd.release();
         if (retry) {
             LOGW("retrying to connect to zygiskd, sleep 1s");
             sleep(1);
         }
     }
 
-    close(fd);
     return -1;
 }
+
+int Connect(uint8_t retry) { return connect_daemon(retry, 0); }
 
 bool PingHeartbeat() {
     UniqueFd fd = Connect(5);
@@ -43,18 +133,41 @@ bool PingHeartbeat() {
         PLOGE("connecting to zygiskd");
         return false;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::PingHeartbeat);
-    return true;
+    return socket_utils::write_u8(fd, (uint8_t) SocketAction::PingHeartbeat);
+}
+
+void LoadCapabilities() {
+    // Capability negotiation is optional during injection, including under backlog pressure.
+    UniqueFd fd = connect_daemon(1, SOCK_NONBLOCK);
+    if (fd < 0 || fcntl(fd, F_SETFL, 0) < 0) return;
+    const timeval timeout{.tv_sec = 1, .tv_usec = 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) return;
+    const auto action = static_cast<uint8_t>(SocketAction::GetCapabilities);
+    if (send(fd, &action, sizeof(action), MSG_NOSIGNAL) != sizeof(action)) return;
+
+    // An old daemon closes the connection. Only a complete reply can enable a fast path.
+    uint32_t capabilities;
+    ssize_t received;
+    do {
+        received = recv(fd, &capabilities, sizeof(capabilities), MSG_WAITALL);
+    } while (received < 0 && errno == EINTR);
+    if (received == static_cast<ssize_t>(sizeof(capabilities))) {
+        daemon_capabilities.store(capabilities, std::memory_order_relaxed);
+    }
 }
 
 uint32_t GetProcessFlags(uid_t uid) {
+    if ((daemon_capabilities.load(std::memory_order_relaxed) & kCapabilityLocalKsuFlags) &&
+        getpid() != g_loader_pid && geteuid() == 0) {
+        if (auto flags = query_ksu_flags(uid)) return *flags;
+    }
+
     UniqueFd fd = Connect(1);
     if (fd == -1) {
         PLOGE("GetProcessFlags");
         return 0;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::GetProcessFlags);
-    socket_utils::write_u32(fd, uid);
+    if (!send_request(fd, SocketAction::GetProcessFlags, static_cast<uint32_t>(uid))) return 0;
     return socket_utils::read_u32(fd);
 }
 
@@ -62,9 +175,9 @@ void CacheMountNamespace(pid_t pid) {
     UniqueFd fd = Connect(1);
     if (fd == -1) {
         PLOGE("CacheMountNamespace");
+        return;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::CacheMountNamespace);
-    socket_utils::write_u32(fd, (uint32_t) pid);
+    send_request(fd, SocketAction::CacheMountNamespace, static_cast<uint32_t>(pid));
 }
 
 // Returns the file descriptor >= 0 on success, or -1 on failure.
@@ -74,8 +187,7 @@ int UpdateMountNamespace(MountNamespace type) {
         PLOGE("UpdateMountNamespace");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::UpdateMountNamespace);
-    socket_utils::write_u8(fd, (uint8_t) type);
+    if (!send_request(fd, SocketAction::UpdateMountNamespace, static_cast<uint8_t>(type))) return -1;
 
     // Read Status Byte
     uint8_t status = socket_utils::read_u8(fd);
@@ -94,37 +206,86 @@ int UpdateMountNamespace(MountNamespace type) {
     return namespace_fd;
 }
 
-std::vector<Module> ReadModules() {
-    std::vector<Module> modules;
+namespace {
+
+constexpr size_t kMaxModuleName = 4096;
+constexpr size_t kModuleChunk = socket_utils::kMaxFdsPerMessage;
+
+bool read_module_name(int fd, std::string& name) {
+    size_t length;
+    if (socket_utils::xread(fd, &length, sizeof(length)) != sizeof(length)) return false;
+    if (length > kMaxModuleName) {
+        LOGE("ReadModules returned an implausible name length: %zu", length);
+        return false;
+    }
+    name.resize(length);
+    return length == 0 || socket_utils::xread(fd, name.data(), length) == (ssize_t) length;
+}
+
+// Keep the daemon's ordering: callers use the position as the module ID. A failed
+// reply destroys the whole partial snapshot before the caller retries.
+std::optional<std::vector<Module>> request_modules(SocketAction action) {
     UniqueFd fd = Connect(1);
-    if (fd == -1) {
+    if (fd < 0) {
         PLOGE("ReadModules");
+        return std::nullopt;
+    }
+    if (!socket_utils::write_u8(fd, static_cast<uint8_t>(action))) return std::nullopt;
+
+    size_t count;
+    if (socket_utils::xread(fd, &count, sizeof(count)) != sizeof(count)) return std::nullopt;
+    std::vector<Module> modules;
+    // Base allocations on received entries, so a malformed count alone cannot allocate
+    // a huge vector and a valid large snapshot is not silently discarded.
+    modules.reserve(std::min(count, kModuleChunk));
+    if (action == SocketAction::ReadModules) {
+        for (size_t i = 0; i < count; ++i) {
+            std::string name;
+            if (!read_module_name(fd, name)) return std::nullopt;
+            UniqueFd library = socket_utils::recv_fd(fd);
+            if (library < 0) return std::nullopt;
+            modules.emplace_back(std::move(name), std::move(library));
+        }
         return modules;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::ReadModules);
-    size_t len = socket_utils::read_usize(fd);
-    for (size_t i = 0; i < len; i++) {
-        std::string name = socket_utils::read_string(fd);
-        int module_fd = socket_utils::recv_fd(fd);
-        modules.emplace_back(name, module_fd);
+
+    for (size_t i = 0; i < count; ++i) {
+        std::string name;
+        if (!read_module_name(fd, name)) return std::nullopt;
+        modules.emplace_back(std::move(name), UniqueFd{});
+    }
+    for (size_t i = 0; i < count;) {
+        std::array<UniqueFd, kModuleChunk> libraries;
+        const size_t size = std::min(count - i, libraries.size());
+        if (!socket_utils::recv_fds(fd, std::span(libraries).first(size))) return std::nullopt;
+        for (size_t j = 0; j < size; ++j) {
+            modules[i + j].memfd = std::move(libraries[j]);
+        }
+        i += size;
     }
     return modules;
 }
 
+}  // namespace
+
+std::vector<Module> ReadModules() {
+    if (daemon_capabilities.load(std::memory_order_relaxed) & kCapabilityBatchModules) {
+        if (auto modules = request_modules(SocketAction::ReadModulesBatch)) {
+            return std::move(*modules);
+        }
+    }
+    if (auto modules = request_modules(SocketAction::ReadModules)) return std::move(*modules);
+    return {};
+}
+
 int ConnectCompanion(size_t index) {
-    int fd = Connect(1);
+    UniqueFd fd = Connect(1);
     if (fd == -1) {
         PLOGE("ConnectCompanion");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::RequestCompanionSocket);
-    socket_utils::write_usize(fd, index);
-    if (socket_utils::read_u8(fd) == 1) {
-        return fd;
-    } else {
-        close(fd);
-        return -1;
-    }
+    if (!send_request(fd, SocketAction::RequestCompanionSocket, index)) return -1;
+    return socket_utils::read_u8(fd) == 1 ? fd.release() : -1;
 }
 
 int GetModuleDir(size_t index) {
@@ -133,8 +294,7 @@ int GetModuleDir(size_t index) {
         PLOGE("GetModuleDir");
         return -1;
     }
-    socket_utils::write_u8(fd, (uint8_t) SocketAction::GetModuleDir);
-    socket_utils::write_usize(fd, index);
+    if (!send_request(fd, SocketAction::GetModuleDir, index)) return -1;
     return socket_utils::recv_fd(fd);
 }
 
@@ -162,8 +322,7 @@ bool RefreshModules(bool ignore_disable) {
         PLOGE("request RefreshModules");
         return false;
     }
-    if (!socket_utils::write_u8(fd, (uint8_t) SocketAction::RefreshModules) ||
-        !socket_utils::write_u8(fd, ignore_disable ? 1 : 0)) {
+    if (!send_request(fd, SocketAction::RefreshModules, static_cast<uint8_t>(ignore_disable))) {
         PLOGE("request RefreshModules");
         return false;
     }

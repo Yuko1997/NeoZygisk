@@ -8,6 +8,7 @@
 //! - A trait (`UnixStreamExt`) for simplified socket communication.
 
 use anyhow::Result;
+use rustix::fs::XattrFlags;
 use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketType, bind, connect, listen, sendto, socket,
 };
@@ -160,12 +161,23 @@ pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
     let addr = SocketAddrUnix::new(path)?;
     let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     bind(&socket, &addr)?;
-    listen(&socket, 10)?; // Backlog of 10
+    listen(&socket, 128)?;
     // Label the socket so the zygote domain may connect on enforcing-SELinux devices.
-    Command::new("chcon")
-        .arg("u:object_r:zygisk_file:s0")
-        .arg(path)
-        .status()?;
+    // The xattr is the same label `chcon` writes, without paying for a process spawn on
+    // every daemon start. Older kernels or policies that reject it still get the command.
+    if rustix::fs::lsetxattr(
+        path,
+        "security.selinux",
+        b"u:object_r:zygisk_file:s0\0",
+        XattrFlags::empty(),
+    )
+    .is_err()
+    {
+        Command::new("chcon")
+            .arg("u:object_r:zygisk_file:s0")
+            .arg(path)
+            .status()?;
+    }
     // As far as DAC has to open: a late-injected system_server connects as system without
     // capabilities, while zygote and the monitor are root and override DAC anyway. Matches
     // the SO_PEERCRED check in `handle_connection`, which admits only root and system.

@@ -74,3 +74,14 @@ add_test(NAME mount_info_test COMMAND mount_info_test)
 add_test(NAME mount_plan_test COMMAND mount_plan_test)
 add_test(NAME zygote_identity_test COMMAND zygote_identity_test)
 add_test(NAME steady_state_test COMMAND steady_state_test)
+
+if(ANDROID)
+    add_executable(daemon_ipc_test
+        daemon_ipc_test.cpp
+        ${LOADER_SRC}/common/daemon.cpp
+        ${LOADER_SRC}/common/socket_utils.cpp
+    )
+    target_include_directories(daemon_ipc_test PRIVATE ${LOADER_SRC}/include)
+    target_link_libraries(daemon_ipc_test PRIVATE log)
+    add_test(NAME daemon_ipc_test COMMAND daemon_ipc_test)
+endif()

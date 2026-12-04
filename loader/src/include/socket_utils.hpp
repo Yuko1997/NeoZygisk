@@ -1,9 +1,15 @@
 #pragma once
 
+#include <span>
 #include <string>
 #include <string_view>
 
+#include "unique_fd.hpp"
+
 namespace socket_utils {
+
+    // Keep in sync with MAX_FDS_PER_MESSAGE in zygiskd.rs.
+    constexpr size_t kMaxFdsPerMessage = 64;
 
     ssize_t xread(int fd, void *buf, size_t count);
 
@@ -22,6 +28,8 @@ namespace socket_utils {
     bool write_u32(int fd, uint32_t val);
 
     int recv_fd(int fd);
+
+    bool recv_fds(int fd, std::span<UniqueFd> fds);
 
     bool write_usize(int fd, size_t val);
 

@@ -88,23 +88,23 @@ pub fn get() -> &'static RootImpl {
         .expect("root_impl::setup() must be called before get()")
 }
 
-/// Checks if a given UID has been granted root privileges by the active root manager.
-pub fn uid_granted_root(uid: i32) -> bool {
-    match get() {
-        RootImpl::APatch => apatch::uid_granted_root(uid),
-        RootImpl::KernelSU => kernelsu::uid_granted_root(uid),
-        RootImpl::Magisk => magisk::uid_granted_root(uid),
-        _ => false,
-    }
+pub fn supports_local_ksu_flags() -> bool {
+    *get() == RootImpl::KernelSU && kernelsu::uses_ioctl()
 }
 
-/// Checks if mounts should be hidden (unmounted) for a given UID.
-pub fn uid_should_umount(uid: i32) -> bool {
+/// Returns the root grant and mount isolation policy for a UID.
+pub fn uid_access(uid: i32) -> (bool, bool) {
     match get() {
-        RootImpl::APatch => apatch::uid_should_umount(uid),
-        RootImpl::KernelSU => kernelsu::uid_should_umount(uid),
-        RootImpl::Magisk => magisk::uid_should_umount(uid),
-        _ => false,
+        RootImpl::APatch => apatch::uid_access(uid),
+        RootImpl::KernelSU => (
+            kernelsu::uid_granted_root(uid),
+            kernelsu::uid_should_umount(uid),
+        ),
+        RootImpl::Magisk => (
+            magisk::uid_granted_root(uid),
+            magisk::uid_should_umount(uid),
+        ),
+        _ => (false, false),
     }
 }
 

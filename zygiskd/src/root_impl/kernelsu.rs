@@ -236,6 +236,16 @@ pub fn detect_version() -> Option<Version> {
     result.as_ref().map(|r| r.version)
 }
 
+pub(super) fn uses_ioctl() -> bool {
+    matches!(
+        KSU_RESULT.get().and_then(|result| result.as_ref()),
+        Some(DetectionResult {
+            method: Method::Ioctl(_),
+            ..
+        })
+    )
+}
+
 /// Checks if a UID has been granted root by KernelSU.
 /// This is a high-level dispatcher function. It checks the cached detection result
 /// and calls the appropriate low-level implementation.

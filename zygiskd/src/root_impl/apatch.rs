@@ -77,24 +77,18 @@ fn parse_config_file() -> Result<Vec<PackageInfo>> {
     Ok(result)
 }
 
-/// Checks if a UID is configured to have root access in APatch.
-pub fn uid_granted_root(uid: i32) -> bool {
+/// Evaluate both flags against the same package configuration.
+pub(super) fn uid_access(uid: i32) -> (bool, bool) {
     match parse_config_file() {
-        Ok(packages) => packages.iter().any(|pkg| pkg.uid == uid && pkg.allow),
+        Ok(packages) => packages
+            .iter()
+            .filter(|pkg| pkg.uid == uid)
+            .fold((false, false), |(allow, exclude), pkg| {
+                (allow || pkg.allow, exclude || pkg.exclude)
+            }),
         Err(e) => {
-            debug!("Could not check APatch root grant status: {}", e);
-            false
-        }
-    }
-}
-
-/// Checks if a UID is on the denylist in APatch.
-pub fn uid_should_umount(uid: i32) -> bool {
-    match parse_config_file() {
-        Ok(packages) => packages.iter().any(|pkg| pkg.uid == uid && pkg.exclude),
-        Err(e) => {
-            debug!("Could not check APatch denylist status: {}", e);
-            false
+            debug!("Could not read APatch policy: {}", e);
+            (false, false)
         }
     }
 }

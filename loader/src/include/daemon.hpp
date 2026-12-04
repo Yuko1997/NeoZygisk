@@ -3,8 +3,9 @@
 #include <unistd.h>
 
 #include <string>
-#include <string_view>
 #include <vector>
+
+#include "unique_fd.hpp"
 
 #if defined(__LP64__)
 #define LP_SELECT(lp32, lp64) lp64
@@ -18,45 +19,13 @@ constexpr auto kCPSocketName = "/" LP_SELECT("cp32", "cp64") ".sock";
 // ones wherever they run at all, so this is the only zygote it can attach.
 constexpr auto kZygoteProgram = "/system/bin/app_process" LP_SELECT("32", "64");
 
-class UniqueFd {
-    using Fd = int;
-
-public:
-    UniqueFd() = default;
-
-    UniqueFd(Fd fd) : fd_(fd) {}
-
-    ~UniqueFd() {
-        if (fd_ >= 0) close(fd_);
-    }
-
-    // Disallow copy
-    UniqueFd(const UniqueFd&) = delete;
-
-    UniqueFd& operator=(const UniqueFd&) = delete;
-
-    // Allow move
-    UniqueFd(UniqueFd&& other) { std::swap(fd_, other.fd_); }
-
-    UniqueFd& operator=(UniqueFd&& other) {
-        std::swap(fd_, other.fd_);
-        return *this;
-    }
-
-    // Implict cast to Fd
-    operator const Fd&() const { return fd_; }
-
-private:
-    Fd fd_ = -1;
-};
-
 namespace zygiskd {
 
 struct Module {
     std::string name;
     UniqueFd memfd;
 
-    inline explicit Module(std::string name, int memfd) : name(name), memfd(memfd) {}
+    Module(std::string name, UniqueFd memfd) : name(std::move(name)), memfd(std::move(memfd)) {}
 };
 
 enum class SocketAction {
@@ -69,6 +38,16 @@ enum class SocketAction {
     GetModuleDir,
     ZygoteRestart,
     RefreshModules,
+    ReadModulesBatch,
+    GetCapabilities,
+};
+
+// Private bits in the GetProcessFlags reply, shared with the injector's mount policy.
+enum : uint32_t {
+    kProcessIsManager = 1u << 27,
+    kProcessRootIsAPatch = 1u << 28,
+    kProcessRootIsKsu = 1u << 29,
+    kProcessRootIsMagisk = 1u << 30,
 };
 
 enum class MountNamespace { Clean, Root };
@@ -80,6 +59,8 @@ std::string GetTmpPath();
 int Connect(uint8_t retry);
 
 bool PingHeartbeat();
+
+void LoadCapabilities();
 
 std::vector<Module> ReadModules();
 

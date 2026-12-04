@@ -27,6 +27,11 @@ $clang = Join-Path $toolchain.FullName "bin\x86_64-linux-android24-clang++.cmd"
 if (-not (Test-Path $clang)) { throw "NDK clang++ not found at $clang" }
 
 $tests = @{
+    "daemon_ipc_test" = @(
+        "$here\daemon_ipc_test.cpp",
+        "$loader\src\common\daemon.cpp",
+        "$loader\src\common\socket_utils.cpp"
+    )
     "mount_marker_test" = @(
         "$here\mount_marker_test.cpp",
         "$loader\src\common\mount_marker.cpp"
@@ -54,7 +59,7 @@ $tests = @{
 foreach ($name in $tests.Keys) {
     $binary = Join-Path $out "$name.exe"
     & $clang -std=c++20 -O1 -static-libstdc++ -o $binary `
-        -I $here -I "$loader\src\include" @($tests[$name])
+        -I $here -I "$loader\src\include" @($tests[$name]) -llog
     if ($LASTEXITCODE -ne 0) { throw "failed to build $name" }
     Write-Output "built $binary"
 }

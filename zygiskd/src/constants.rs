@@ -56,8 +56,18 @@ pub enum DaemonSocketAction {
     GetModuleDir,
     ZygoteRestart,
     /// Rebuild the module snapshot from disk and acknowledge with 1 (ok) or 0 (kept the
-    /// previous snapshot). Must stay last to match `SocketAction` in `daemon.hpp`.
+    /// previous snapshot).
     RefreshModules,
+    /// Action numbers and capability bits are shared with the C++ loader.
+    ReadModulesBatch,
+    GetCapabilities,
+}
+
+bitflags! {
+    pub struct DaemonCapabilities: u32 {
+        const BATCH_MODULES = 1 << 0;
+        const LOCAL_KSU_FLAGS = 1 << 1;
+    }
 }
 
 bitflags! {

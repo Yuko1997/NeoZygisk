@@ -339,6 +339,18 @@ fn handle_connection(
             }
             stream.write_u8(status)?;
         }
+        DaemonSocketAction::CleanNamespace => {
+            let pid = stream.read_u32()? as i32;
+            // In-place, so the caller keeps its own namespace and every child it forks
+            // afterwards inherits the cleaned view. Boot-only: the zygote asks when its
+            // own credential cannot unmount a mount it owns.
+            let result = crate::mount::clean_namespace(pid);
+            match &result {
+                Ok(()) => info!("cleaned the mount namespace of pid {}", pid),
+                Err(e) => warn!("cannot clean the mount namespace of pid {}: {e:#}", pid),
+            }
+            stream.write_u8(if result.is_ok() { 1 } else { 0 })?;
+        }
         DaemonSocketAction::PingHeartbeat => {
             // Name the process this answers for. The controller cannot work it out from the
             // outside: our library stays mapped in a zygote whether or not the heartbeat

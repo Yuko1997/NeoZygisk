@@ -185,6 +185,18 @@ bool CacheMountNamespace(pid_t pid) {
     return socket_utils::read_u8(fd) == (kNamespaceCachedClean | kNamespaceCachedRoot);
 }
 
+bool CleanNamespaceInPlace(pid_t pid) {
+    UniqueFd fd = Connect(1);
+    if (fd == -1) {
+        PLOGE("CleanNamespaceInPlace");
+        return false;
+    }
+    if (!send_request(fd, SocketAction::CleanNamespace, static_cast<uint32_t>(pid))) {
+        return false;
+    }
+    return socket_utils::read_u8(fd) == 1;
+}
+
 // Returns the file descriptor >= 0 on success, or -1 on failure.
 int UpdateMountNamespace(MountNamespace type) {
     UniqueFd fd = Connect(1);

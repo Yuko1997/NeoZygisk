@@ -72,6 +72,8 @@ fn describe(namespace_type: MountNamespace) -> &'static str {
 
 /// Argument that turns this binary into the namespace capture helper.
 const HELPER_COMMAND: &str = "mount-helper";
+/// Argument that turns this binary into the in-place cleanup helper.
+const CLEAN_HELPER_COMMAND: &str = "clean-helper";
 /// Upper bound for one capture, including the helper's exit. The daemon must answer a
 /// stalled request with an error rather than hold an accept-path caller forever.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -275,6 +277,69 @@ pub fn run_helper(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+/// Entry point for `argv[1] == "clean-helper"`: `<pid> <socket fd>`.
+///
+/// Unlike a capture this does not unshare: the target process's own mount namespace is
+/// changed in place, so every child it forks afterwards inherits the cleaned view. Only
+/// used for a namespace whose owner cannot perform the unmount itself.
+///
+/// Returns the process exit code: 0 only when the report says nothing remains.
+pub fn run_clean_helper(args: &[String]) -> i32 {
+    let parsed = (|| -> Result<(i32, UnixStream)> {
+        let pid: i32 = args
+            .get(2)
+            .context("clean-helper needs a target pid")?
+            .parse()
+            .context("clean-helper received an invalid pid")?;
+        let fd: RawFd = args
+            .get(3)
+            .context("clean-helper needs a socket descriptor")?
+            .parse()
+            .context("clean-helper received an invalid socket descriptor")?;
+        Ok((pid, unsafe { UnixStream::from_raw_fd(fd) }))
+    })();
+
+    let (pid, mut stream) = match parsed {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            log::error!("mount namespace clean helper: {e:#}");
+            return 2;
+        }
+    };
+
+    root_impl::setup();
+    let report = clean_in_place(pid);
+    if report.status != 0 {
+        warn!(
+            "mount namespace clean helper: pid {} stopped at stage {} (errno {}): {} attempted, {} remaining",
+            pid, report.stage, report.errno, report.attempted, report.remaining
+        );
+    }
+    if let Err(e) = stream.write_all(&report.encode()) {
+        log::error!("mount namespace clean helper: cannot send the report: {e}");
+        return 1;
+    }
+    if report.status == 0 { 0 } else { 1 }
+}
+
+/// Unmounts module mounts in the target's own namespace without unsharing it.
+fn clean_in_place(pid: i32) -> Report {
+    if let Err(e) = switch_mount_namespace(pid) {
+        return Report::error(STAGE_SETNS, errno_of_anyhow(&e));
+    }
+    match clean_module_mounts() {
+        Ok((attempted, 0)) => Report::ok(attempted),
+        Ok((attempted, remaining)) => Report {
+            status: 1,
+            stage: STAGE_RESIDUAL,
+            errno: 0,
+            attempted,
+            remaining,
+        },
+        Err(e) => Report::error(STAGE_UNMOUNT, errno_of_anyhow(&e)),
+    }
 }
 
 fn capture(pid: i32, namespace_type: MountNamespace, stream: &mut UnixStream) -> Report {
@@ -827,7 +892,75 @@ fn wait_bounded(child: &mut Child, deadline: Instant) -> Result<std::process::Ex
     }
 }
 
+/// Unmounts module mounts in `pid`'s own namespace, without unsharing it.
+///
+/// Returns `Ok` only when the helper proved that nothing remains, so a caller can keep
+/// its "not cleaned" state instead of assuming the namespace is clean.
+pub fn clean_namespace(pid: i32) -> Result<()> {
+    if pid <= 0 {
+        return Err(Error::from_raw_os_error(libc::EINVAL))
+            .context("the target pid is not valid");
+    }
+    let (mut parent_sock, child_sock) =
+        UnixStream::pair().context("cannot create the helper socket pair")?;
+    let deadline = Instant::now() + HELPER_TIMEOUT;
+    let child_fd = child_sock.as_raw_fd();
+    if unsafe { libc::fcntl(child_fd, libc::F_SETFD, 0) } == -1 {
+        return Err(Error::last_os_error())
+            .context("cannot clear close-on-exec on the helper socket");
+    }
+
+    let exe = std::env::current_exe().context("cannot resolve the daemon executable")?;
+    let mut child = Command::new(&exe)
+        .arg(CLEAN_HELPER_COMMAND)
+        .arg(pid.to_string())
+        .arg(child_fd.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("cannot spawn the helper at {}", exe.display()))?;
+    drop(child_sock);
+
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    parent_sock.set_read_timeout(Some(remaining))?;
+    parent_sock.set_write_timeout(Some(HELPER_TIMEOUT))?;
+
+    let reply = read_report(&mut parent_sock);
+    if reply.is_err() {
+        let _ = child.kill();
+    }
+    let status = wait_bounded(&mut child, deadline)?;
+    let report = reply?;
+    if !status.success() {
+        bail!(
+            "the clean helper for pid {} exited with {} after reporting stage {}",
+            pid,
+            status,
+            report.stage
+        );
+    }
+    if report.remaining != 0 {
+        bail!(
+            "{} module mount(s) survived the in-place cleanup of pid {}",
+            report.remaining,
+            pid
+        );
+    }
+    Ok(())
+}
+
 fn read_helper_reply(stream: &mut UnixStream) -> Result<(Report, Option<OwnedFd>)> {
+    let report = read_report(stream)?;
+    let raw = stream
+        .recv_fd()
+        .context("the helper did not send its namespace descriptor")?;
+    Ok((report, Some(unsafe { OwnedFd::from_raw_fd(raw) })))
+}
+
+fn read_report(stream: &mut UnixStream) -> Result<Report> {
     let mut bytes = [0u8; REPORT_LEN];
     stream
         .read_exact(&mut bytes)
@@ -842,10 +975,7 @@ fn read_helper_reply(stream: &mut UnixStream) -> Result<(Report, Option<OwnedFd>
             report.remaining
         );
     }
-    let raw = stream
-        .recv_fd()
-        .context("the helper did not send its namespace descriptor")?;
-    Ok((report, Some(unsafe { OwnedFd::from_raw_fd(raw) })))
+    Ok(report)
 }
 
 // --- Diagnostics -------------------------------------------------------------------------

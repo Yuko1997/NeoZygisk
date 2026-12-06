@@ -206,6 +206,23 @@ void test_cache_namespace_status(int listener) {
     complete.join();
 }
 
+void test_clean_namespace_status(int listener) {
+    section("an in-place cleanup only reports success when the daemon proved it");
+    std::thread ok([&] {
+        auto client = accept_action(listener, SocketAction::CleanNamespace);
+        require(socket_utils::write_u8(client, 1));
+    });
+    CHECK(zygiskd::CleanNamespaceInPlace(4321));
+    ok.join();
+
+    std::thread failed([&] {
+        auto client = accept_action(listener, SocketAction::CleanNamespace);
+        require(socket_utils::write_u8(client, 0));
+    });
+    CHECK(!zygiskd::CleanNamespaceInPlace(4321));
+    failed.join();
+}
+
 }  // namespace
 
 int main() {
@@ -227,6 +244,7 @@ int main() {
     test_module_fallback(listener);
     test_refresh_timeout(listener);
     test_cache_namespace_status(listener);
+    test_clean_namespace_status(listener);
     unlink(path.c_str());
     rmdir(directory);
     return test_summary("daemon_ipc_test");

@@ -124,6 +124,11 @@ fn start() {
         Some("mount-helper") => {
             std::process::exit(mount::run_helper(&args));
         }
+        // Internal: unmount module mounts in a process's own namespace. Unlike the capture
+        // helper this does not unshare, so the target's existing view is changed in place.
+        Some("clean-helper") => {
+            std::process::exit(mount::run_clean_helper(&args));
+        }
         // Diagnostics: run one real capture and report the resulting view.
         Some("probe-namespace") => {
             let argument = args.get(2).map(String::as_str);

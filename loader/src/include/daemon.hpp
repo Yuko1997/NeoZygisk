@@ -40,6 +40,7 @@ enum class SocketAction {
     RefreshModules,
     ReadModulesBatch,
     GetCapabilities,
+    CleanNamespace,
 };
 
 // Private bits in the GetProcessFlags reply, shared with the injector's mount policy.
@@ -74,6 +75,13 @@ enum : uint8_t { kNamespaceCachedClean = 1u << 0, kNamespaceCachedRoot = 1u << 1
 /// Returns true only when the daemon proved both, so a caller can tell "isolated" from
 /// "not isolated" instead of assuming the capture worked.
 bool CacheMountNamespace(pid_t pid);
+
+/// Asks the daemon to unmount module mounts in `pid`'s own mount namespace, in place.
+///
+/// Unlike a capture this does not unshare, so the target keeps its view and every child it
+/// forks afterwards inherits the cleaned one. Used when the target cannot unmount a mount
+/// itself. Returns true only when the daemon proved that nothing remains.
+bool CleanNamespaceInPlace(pid_t pid);
 
 int UpdateMountNamespace(MountNamespace type);
 

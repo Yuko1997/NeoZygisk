@@ -61,6 +61,9 @@ pub enum DaemonSocketAction {
     /// Action numbers and capability bits are shared with the C++ loader.
     ReadModulesBatch,
     GetCapabilities,
+    /// Unmount module mounts in the caller-named process's own namespace, without
+    /// unsharing it. Used when the zygote cannot unmount a mount itself.
+    CleanNamespace,
 }
 
 bitflags! {

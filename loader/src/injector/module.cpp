@@ -562,7 +562,18 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
                                           g_hook->zygote_traces.end(), removal_predicate);
 
             g_hook->zygote_traces.erase(new_end, g_hook->zygote_traces.end());
-            g_hook->zygote_unmounted = true;
+            if (!g_hook->zygote_traces.empty()) {
+                // The zygote cannot unmount every filesystem it owns; the daemon can, and
+                // it cleans this namespace in place so every later child inherits it.
+                LOGW("%zu mount(s) could not be unmounted from the zygote, asking the daemon",
+                     g_hook->zygote_traces.size());
+                if (zygiskd::CleanNamespaceInPlace(getpid())) {
+                    g_hook->zygote_traces.clear();
+                } else {
+                    LOGE("the daemon could not clean the zygote mount namespace");
+                }
+            }
+            g_hook->zygote_unmounted = g_hook->zygote_traces.empty();
         }
     }
 

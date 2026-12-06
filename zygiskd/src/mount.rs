@@ -28,6 +28,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,13 @@ const REPORT_LEN: usize = 16;
 /// Module mounts can sit on top of each other, so a pass can reveal the next candidate.
 /// Three passes bound the work while still reaching the fixpoint on real layouts.
 const MAX_UNMOUNT_PASSES: usize = 3;
+/// Mount points that vold creates when the primary user starts. A capture taken before they
+/// exist is a view with no internal storage, and it stays that way: the capture cuts
+/// propagation, so a volume mounted later can never appear in it.
+const USER_STORAGE_ANCHORS: [&str; 2] = [
+    "/mnt/user/0/emulated",
+    "/mnt/pass_through/0/emulated",
+];
 
 const STAGE_NONE: u8 = 0;
 const STAGE_SETNS: u8 = 1;
@@ -503,6 +511,7 @@ struct ReadyNamespace {
 pub struct MountNamespaceManager {
     clean: Mutex<Slot>,
     root: Mutex<Slot>,
+    retrying: AtomicBool,
 }
 
 impl MountNamespaceManager {
@@ -511,6 +520,7 @@ impl MountNamespaceManager {
         Self {
             clean: Mutex::new(Slot::default()),
             root: Mutex::new(Slot::default()),
+            retrying: AtomicBool::new(false),
         }
     }
 
@@ -650,6 +660,18 @@ impl MountNamespaceManager {
             }
         }
     }
+
+    /// Claims the one background retry slot. Returns false when one is already running.
+    pub fn begin_retry(&self) -> bool {
+        self.retrying
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Releases the background retry slot.
+    pub fn end_retry(&self) {
+        self.retrying.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
@@ -677,6 +699,14 @@ fn prepare(pid: i32, namespace_type: MountNamespace) -> Result<ReadyNamespace> {
     // "zygote child exited" case leaves no trace behind.
     let source = NsIdentity::from_path(&PathBuf::from(format!("/proc/{}/ns/mnt", pid)))
         .with_context(|| format!("the source process {} has no readable mount namespace", pid))?;
+
+    // A clean view captured before vold mounts the primary user's storage has no
+    // /storage at all, and the capture cuts propagation so it never gains one. Publishing
+    // it would leave every app in a view where internal storage looks empty. Wait for the
+    // platform view instead: the caller falls back to it, and the daemon retries.
+    if namespace_type == MountNamespace::Clean && !source_has_user_storage(pid)? {
+        bail!("the source view has no user storage mount yet");
+    }
 
     let (report, fd) = run_helper_process(pid, namespace_type)?;
     let fd = fd.context("the helper reported success without a namespace descriptor")?;
@@ -706,6 +736,21 @@ fn prepare(pid: i32, namespace_type: MountNamespace) -> Result<ReadyNamespace> {
         );
     }
     Ok(ReadyNamespace { fd, identity })
+}
+
+/// Whether the source process's view already contains the mounted primary user storage.
+fn source_has_user_storage(pid: i32) -> Result<bool> {
+    let path = format!("/proc/{}/mountinfo", pid);
+    let raw = fs::read(&path).with_context(|| format!("cannot read {}", path))?;
+    if raw.is_empty() || !raw.ends_with(b"\n") {
+        bail!("{} is empty or was read short", path);
+    }
+    let text = std::str::from_utf8(&raw).with_context(|| format!("{} is not UTF-8", path))?;
+    Ok(text.lines().any(|line| {
+        line.split(' ')
+            .nth(4)
+            .is_some_and(|mount_point| USER_STORAGE_ANCHORS.contains(&mount_point))
+    }))
 }
 
 fn run_helper_process(

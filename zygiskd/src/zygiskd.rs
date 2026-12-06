@@ -303,6 +303,33 @@ fn handle_connection(
             if let Err(e) = &root {
                 warn!("Root mount namespace is unavailable: {e:#}");
             }
+            // The first capture of a boot runs before vold mounts the primary user's
+            // storage; publishing that view would hide internal storage from every app.
+            // Keep the platform view for now and publish a clean one once it settles.
+            if clean.is_err() && context.mount_manager.begin_retry() {
+                let manager = Arc::clone(&context.mount_manager);
+                let spawned = thread::Builder::new()
+                    .name("mount-retry".to_owned())
+                    .spawn(move || {
+                        for _ in 0..120 {
+                            std::thread::sleep(Duration::from_millis(500));
+                            if manager
+                                .save_mount_namespace(pid, MountNamespace::Clean)
+                                .is_ok()
+                            {
+                                info!(
+                                    "clean mount namespace published after the platform view settled"
+                                );
+                                break;
+                            }
+                        }
+                        manager.end_retry();
+                    });
+                if let Err(e) = spawned {
+                    context.mount_manager.end_retry();
+                    warn!("cannot start the mount namespace retry: {}", e);
+                }
+            }
             let mut status = 0u8;
             if clean.is_ok() {
                 status |= CACHE_NAMESPACE_CLEAN;

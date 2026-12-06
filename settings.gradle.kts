@@ -20,5 +20,6 @@ rootProject.name = "NeoZygisk"
 include(
     ":loader",
     ":module",
+    ":tests:mountprobe",
     ":zygiskd",
 )

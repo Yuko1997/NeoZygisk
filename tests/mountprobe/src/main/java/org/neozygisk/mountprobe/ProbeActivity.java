@@ -61,6 +61,12 @@ public class ProbeActivity extends Activity {
                 + " " + moduleMounts);
         Log.i(TAG, "module_only " + describe(MODULE_ONLY));
         Log.i(TAG, "overmounted " + describe(OVERMOUNTED) + " sha256=" + sha256(OVERMOUNTED));
+        String targets = getIntent().getStringExtra("targets");
+        if (targets != null) {
+            for (String target : targets.split(",")) {
+                Log.i(TAG, "target " + describe(target) + " sample=" + sample(target));
+            }
+        }
 
         File positive = new File(getFilesDir(), "positive.txt");
         try (FileOutputStream out = new FileOutputStream(positive)) {
@@ -93,6 +99,16 @@ public class ProbeActivity extends Activity {
             return hex.toString();
         } catch (Exception e) {
             return "error:" + e;
+        }
+    }
+
+    private String sample(String path) {
+        try (InputStream in = new FileInputStream(path)) {
+            byte[] buffer = new byte[24];
+            int read = in.read(buffer);
+            return read <= 0 ? "" : new String(buffer, 0, read).trim();
+        } catch (Exception e) {
+            return "unreadable";
         }
     }
 }

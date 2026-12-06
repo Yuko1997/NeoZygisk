@@ -504,7 +504,9 @@ void ZygiskContext::nativeForkSystemServer_pre() {
     fork_pre();
     if (is_child()) {
         server_specialize_pre();
-        zygiskd::CacheMountNamespace(getpid());
+        if (!zygiskd::CacheMountNamespace(getpid())) {
+            LOGW("mount namespace isolation is unavailable; this boot keeps the platform view");
+        }
     }
     sanitize_fds();
 }

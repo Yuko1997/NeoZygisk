@@ -66,7 +66,14 @@ std::vector<Module> ReadModules();
 
 uint32_t GetProcessFlags(uid_t uid);
 
-void CacheMountNamespace(pid_t pid);
+// Bits in the daemon's CacheMountNamespace reply, mirroring zygiskd's constants.
+enum : uint8_t { kNamespaceCachedClean = 1u << 0, kNamespaceCachedRoot = 1u << 1 };
+
+/// Asks the daemon to capture both namespace views from `pid`.
+///
+/// Returns true only when the daemon proved both, so a caller can tell "isolated" from
+/// "not isolated" instead of assuming the capture worked.
+bool CacheMountNamespace(pid_t pid);
 
 int UpdateMountNamespace(MountNamespace type);
 

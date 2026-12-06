@@ -109,11 +109,16 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
         bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
                               g_ctx->flags & DO_REVERT_UNMOUNT;
         if (!should_unmount && g_hook->zygote_unmounted) {
-            ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Root);
+            if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Root)) {
+                LOGW("could not re-enter the root mount namespace; keeping the current view");
+            }
         }
         bool is_zygote_clean = g_hook->zygote_unmounted && g_hook->zygote_traces.size() == 0;
         if (should_unmount && !is_zygote_clean) {
-            ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean);
+            if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean)) {
+                LOGW("could not enter the clean mount namespace; module mounts stay visible "
+                     "to this process");
+            }
         }
     }
 

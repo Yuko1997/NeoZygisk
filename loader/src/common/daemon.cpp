@@ -171,13 +171,18 @@ uint32_t GetProcessFlags(uid_t uid) {
     return socket_utils::read_u32(fd);
 }
 
-void CacheMountNamespace(pid_t pid) {
+bool CacheMountNamespace(pid_t pid) {
     UniqueFd fd = Connect(1);
     if (fd == -1) {
         PLOGE("CacheMountNamespace");
-        return;
+        return false;
     }
-    send_request(fd, SocketAction::CacheMountNamespace, static_cast<uint32_t>(pid));
+    if (!send_request(fd, SocketAction::CacheMountNamespace, static_cast<uint32_t>(pid))) {
+        return false;
+    }
+    // A daemon that could not prove both views answers with a partial mask; one from an
+    // older build closes the socket, which reads as 0 and therefore as "not proven".
+    return socket_utils::read_u8(fd) == (kNamespaceCachedClean | kNamespaceCachedRoot);
 }
 
 // Returns the file descriptor >= 0 on success, or -1 on failure.

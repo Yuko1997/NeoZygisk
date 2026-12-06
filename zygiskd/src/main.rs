@@ -72,6 +72,9 @@
 //! - `companion <fd>`: Starts a companion process for a Zygisk module.
 //! - `version`: Prints the daemon version.
 //! - `root`: Detects and prints the current root implementation.
+//! - `mount-helper <pid> <kind> <fd>`: Internal entry point for the short-lived process
+//!   that builds a mount namespace view for the daemon.
+//! - `probe-namespace [pid]`: Prints what a real capture of the clean view produces.
 
 mod companion;
 mod constants;
@@ -115,6 +118,21 @@ fn start() {
         Some("root") => {
             root_impl::setup();
             println!("Detected root implementation: {:?}", root_impl::get());
+        }
+        // Internal: the daemon re-executes itself to capture a namespace outside the
+        // process that serves requests from worker threads.
+        Some("mount-helper") => {
+            std::process::exit(mount::run_helper(&args));
+        }
+        // Diagnostics: run one real capture and report the resulting view.
+        Some("probe-namespace") => {
+            let argument = args.get(2).map(String::as_str);
+            let self_test = argument == Some("--self-test");
+            let pid = argument.and_then(|value| value.parse().ok());
+            if let Err(e) = mount::probe(pid, self_test) {
+                error!("namespace probe failed: {e:#}");
+                std::process::exit(1);
+            }
         }
         _ => {
             // Default mode: the main daemon. It accepts an optional `--workdir <path>`

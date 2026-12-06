@@ -38,6 +38,9 @@ use std::{
 const REQUEST_WORKERS: usize = 4;
 const REQUEST_QUEUE_SIZE: usize = 128;
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bits in the `CacheMountNamespace` reply, mirrored by the loader.
+const CACHE_NAMESPACE_CLEAN: u8 = 1;
+const CACHE_NAMESPACE_ROOT: u8 = 2;
 
 struct Request {
     action: DaemonSocketAction,
@@ -161,6 +164,11 @@ impl AppContext {
         // socket is closed has no remaining caller, so it exits on its own.
         *self.modules.write().unwrap() = Arc::new(modules);
         self.reap_companions();
+        // The module set decides which mounts exist, so a view captured from the old set
+        // no longer matches this one. It is kept and marked stale rather than dropped:
+        // readers stay on an isolated view until a capture for the new set replaces it,
+        // instead of falling back to the platform view that carries the module mounts.
+        self.mount_manager.mark_stale(MountNamespace::Clean);
         info!("Module snapshot refreshed: {} module(s) {:?}", count, names);
         Ok(count)
     }
@@ -280,12 +288,29 @@ fn handle_connection(
         // subsequent app requests, and refresh acknowledges the published snapshot.
         DaemonSocketAction::CacheMountNamespace => {
             let pid = stream.read_u32()? as i32;
-            context
+            // Report each namespace separately, and never publish a capture that was not
+            // proven: a caller that only received one of the two must not conclude that
+            // the clean view exists.
+            let clean = context
                 .mount_manager
-                .save_mount_namespace(pid, MountNamespace::Clean)?;
-            context
+                .save_mount_namespace(pid, MountNamespace::Clean);
+            let root = context
                 .mount_manager
-                .save_mount_namespace(pid, MountNamespace::Root)?;
+                .save_mount_namespace(pid, MountNamespace::Root);
+            if let Err(e) = &clean {
+                warn!("Clean mount namespace is unavailable: {e:#}");
+            }
+            if let Err(e) = &root {
+                warn!("Root mount namespace is unavailable: {e:#}");
+            }
+            let mut status = 0u8;
+            if clean.is_ok() {
+                status |= CACHE_NAMESPACE_CLEAN;
+            }
+            if root.is_ok() {
+                status |= CACHE_NAMESPACE_ROOT;
+            }
+            stream.write_u8(status)?;
         }
         DaemonSocketAction::PingHeartbeat => {
             // Name the process this answers for. The controller cannot work it out from the
@@ -299,6 +324,11 @@ fn handle_connection(
         }
         DaemonSocketAction::ZygoteRestart => {
             info!("Zygote restarted, dropping companions and rescanning modules.");
+            // The zygote that provided the source process instance is gone, so both cached
+            // views belong to a retired generation. The replacement zygote recaptures them
+            // when it forks system_server, before any app can ask for one.
+            context.mount_manager.invalidate(MountNamespace::Clean);
+            context.mount_manager.invalidate(MountNamespace::Root);
             // Drop the companions first and unconditionally: they served a framework that
             // no longer exists, and leaving it to the snapshot swap would strand them if
             // the rescan failed.
@@ -705,11 +735,20 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
         // Namespace is already cached, send the FD to the client.
         // SUCCESS: Send Status '1', then the FD.
         stream.write_u8(1)?;
-        stream.send_fd(fd)?;
+        stream.send_fd(fd.as_raw_fd())?;
     } else {
         // FAILURE: Send Status '0'.
         // Do NOT send an FD or random u32 bytes, just stop here.
-        warn!("Namespace {:?} is not cached yet.", namespace_type);
+        // Say why: a capture that failed and a capture that never ran both leave the
+        // caller on the platform path, and the two need different answers.
+        let reason = context
+            .mount_manager
+            .last_failure(namespace_type)
+            .unwrap_or_else(|| "no capture has completed yet".to_owned());
+        warn!(
+            "Namespace {:?} is not available: {}",
+            namespace_type, reason
+        );
         stream.write_u8(0)?;
     }
     Ok(())

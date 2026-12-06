@@ -638,7 +638,15 @@ impl MountNamespaceManager {
                 // A failed replacement keeps whatever was published: an older view with
                 // module mounts removed is still safer than the platform view.
                 slot.last_failure = Some(format!("{e:#}"));
-                Err(e)
+                if slot.view.is_some() {
+                    warn!(
+                        "keeping the previous {} mount namespace: {e:#}",
+                        describe(namespace_type)
+                    );
+                    Ok(())
+                } else {
+                    Err(e)
+                }
             }
         }
     }
@@ -1015,10 +1023,11 @@ mod tests {
 
         // The stale view is still served: the platform view still carries module mounts.
         assert!(manager.get_namespace_fd(MountNamespace::Clean).is_some());
-        // It is replaced rather than reused, and a failed replacement keeps it.
+        // It is replaced rather than reused, and a failed replacement keeps it -- the
+        // caller still reports success because a proven view is available.
         assert!(manager
             .save_mount_namespace(i32::MAX - 1, MountNamespace::Clean)
-            .is_err());
+            .is_ok());
         assert!(manager.get_namespace_fd(MountNamespace::Clean).is_some());
         assert!(manager.last_failure(MountNamespace::Clean).is_some());
     }

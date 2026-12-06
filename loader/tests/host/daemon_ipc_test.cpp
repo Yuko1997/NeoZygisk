@@ -180,6 +180,32 @@ void test_refresh_timeout(int listener) {
     server.join();
 }
 
+void test_cache_namespace_status(int listener) {
+    section("a namespace capture only reports success when both views were proven");
+    std::thread partial([&] {
+        auto client = accept_action(listener, SocketAction::CacheMountNamespace);
+        // A daemon that could not prove the clean view answers with a partial mask.
+        require(socket_utils::write_u8(client, zygiskd::kNamespaceCachedRoot));
+    });
+    CHECK(!zygiskd::CacheMountNamespace(4242));
+    partial.join();
+
+    std::thread closed([&] {
+        // An older daemon did not write a status byte at all; EOF must read as failure.
+        accept_action(listener, SocketAction::CacheMountNamespace);
+    });
+    CHECK(!zygiskd::CacheMountNamespace(4242));
+    closed.join();
+
+    std::thread complete([&] {
+        auto client = accept_action(listener, SocketAction::CacheMountNamespace);
+        require(socket_utils::write_u8(
+                client, zygiskd::kNamespaceCachedClean | zygiskd::kNamespaceCachedRoot));
+    });
+    CHECK(zygiskd::CacheMountNamespace(4242));
+    complete.join();
+}
+
 }  // namespace
 
 int main() {
@@ -200,6 +226,7 @@ int main() {
     test_module_protocol(listener);
     test_module_fallback(listener);
     test_refresh_timeout(listener);
+    test_cache_namespace_status(listener);
     unlink(path.c_str());
     rmdir(directory);
     return test_summary("daemon_ipc_test");

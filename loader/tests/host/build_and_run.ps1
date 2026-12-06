@@ -12,7 +12,10 @@
 
 param(
     [string]$Ndk = "$env:LOCALAPPDATA\Android\Sdk\ndk\27.2.12479018",
-    [string]$Device = ""
+    [string]$Device = "",
+    [ValidateSet("x86_64", "arm64")]
+    [string]$Arch = "x86_64",
+    [switch]$Root
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +26,8 @@ $out = Join-Path $here "build"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 $toolchain = Get-ChildItem "$Ndk\toolchains\llvm\prebuilt" -Directory | Select-Object -First 1
-$clang = Join-Path $toolchain.FullName "bin\x86_64-linux-android24-clang++.cmd"
+$target = if ($Arch -eq "arm64") { "aarch64-linux-android24" } else { "x86_64-linux-android24" }
+$clang = Join-Path $toolchain.FullName "bin\$target-clang++.cmd"
 if (-not (Test-Path $clang)) { throw "NDK clang++ not found at $clang" }
 
 $tests = @{
@@ -67,12 +71,17 @@ foreach ($name in $tests.Keys) {
 if ($Device) {
     foreach ($name in $tests.Keys) {
         $local = Join-Path $out "$name.exe"
-        $remote = "/data/local/tmp/$name.exe"
+        $remote = "/data/local/tmp/$name-$Arch.exe"
         & adb -s $Device push $local $remote | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "failed to push $name" }
         & adb -s $Device shell chmod 755 $remote
         if ($LASTEXITCODE -ne 0) { throw "failed to chmod $name" }
-        & adb -s $Device shell $remote
+        if ($Root) {
+            & adb -s $Device shell "su -c $remote"
+        } else {
+            & adb -s $Device shell $remote
+        }
         if ($LASTEXITCODE -ne 0) { throw "$name failed" }
+        & adb -s $Device shell rm -f $remote | Out-Null
     }
 }

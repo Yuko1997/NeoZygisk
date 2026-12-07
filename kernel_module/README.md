@@ -278,6 +278,7 @@ skipped_no_storage=...
 pending_namespaces=...
 deferred_normalized=...
 deferred_timeouts=...
+deferred_dropped=...
 lock_audit=0|1
 lock_checks=...
 lock_namespace_sem_held=...
@@ -291,6 +292,11 @@ abi=1
 `normalize=0` 只保留 patch/trampoline，用于 P0 诊断；发布配置默认
 `normalize=1`。已在 arm64 真机 / Android 17 / stock 内核验证：冷启动后内部存储可见，
 app 视图 `masters={1}`，DuckDetector 的 `Missing master ID` 与跨进程挂载差异消失。
+
+`pending_namespaces` 表示还没有看到用户存储、正在重试的 namespace。worker 每秒
+重试一次：存储出现后立即归一化；namespace 已经死亡（只剩模块持有的引用）时计入
+`deferred_dropped` 并释放引用；仍存活但 24 小时没有存储的极端情况才计入
+`deferred_timeouts`。因此普通锁屏超过 60 秒不会再把 app namespace 丢成旧视图。
 
 ### 模块挂载过滤（§5.2）
 
@@ -358,7 +364,8 @@ lock_last_phase   # 1=entry, 2=return
 
 目标内核没有 lockdep。`namespace_sem` 通过 owner 指针区分“当前任务持有”和
 “其它任务并发持有”；只有 self-held 才 `WARN_ONCE`。`mount_lock` 只能做
-保守的“任一持有者”检查。POC 建议：
+保守的“任一持有者”检查，因此只累计 `lock_mount_hash_held`，不再发出
+`WARN_ONCE`，避免并发持有者污染启动日志。POC 建议：
 
 ```sh
 insmod neozygisk_kernel.ko lifecycle=0 path_hide=0 mnt_guard=1 normalize=0 \

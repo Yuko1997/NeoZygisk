@@ -33,6 +33,7 @@
 #include <linux/path.h>
 #include <linux/preempt.h>
 #include <linux/proc_fs.h>
+#include <linux/refcount.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
 #include <linux/seqlock.h>
@@ -53,7 +54,7 @@
 
 #define NZ_GUARD_ABI 1
 #define NZ_PATCH_TIMEOUT_MS 5000
-#define NZ_PENDING_RETRIES 60
+#define NZ_PENDING_MAX_RETRIES 86400
 #define NZ_MAX_CANDIDATES 4096
 #define NZ_UNMOUNT_PASSES 3
 #define NZ_UMOUNT_PROPAGATE 2
@@ -146,6 +147,7 @@ static atomic64_t nz_skipped_no_storage = ATOMIC64_INIT(0);
 static atomic64_t nz_pending_namespaces = ATOMIC64_INIT(0);
 static atomic64_t nz_deferred_normalized = ATOMIC64_INIT(0);
 static atomic64_t nz_deferred_timeouts = ATOMIC64_INIT(0);
+static atomic64_t nz_deferred_dropped = ATOMIC64_INIT(0);
 static atomic64_t nz_mounts_removed = ATOMIC64_INIT(0);
 static atomic64_t nz_unmount_failures = ATOMIC64_INIT(0);
 static atomic64_t nz_unmount_shared_skips = ATOMIC64_INIT(0);
@@ -256,8 +258,12 @@ static void nz_audit_locks(int phase) {
     }
     if (mount_held) {
         atomic64_inc(&nz_lock_mount_hash_held);
-        WARN_ONCE(1, "neozygisk_mnt_guard: mount_lock held at phase %d\n",
-                  phase);
+        /*
+         * spin_is_locked() cannot identify the owner.  A hit is therefore a
+         * conservative any-holder observation, not evidence that this task
+         * holds the lock.  Keep it visible in status; a WARN here would fire
+         * on unrelated concurrent holders and poison dmesg at boot.
+         */
     }
 }
 
@@ -1017,6 +1023,15 @@ static void nz_normalize_mnt_ns(struct mnt_namespace *ns) {
     }
 }
 
+static bool nz_pending_ns_alive(const struct nz_pending_ns *pending) {
+    /*
+     * The pending entry owns one reference.  More than one reference means
+     * the namespace is still installed somewhere and may receive user
+     * storage later; only our reference means it is dead and can be dropped.
+     */
+    return refcount_read(&pending->ns->ns.count) > 1;
+}
+
 static void nz_pending_work_fn(struct work_struct *work) {
     LIST_HEAD(local);
     struct nz_pending_ns *pending;
@@ -1046,7 +1061,10 @@ static void nz_pending_work_fn(struct work_struct *work) {
             }
             atomic64_inc(&nz_deferred_normalized);
             done = true;
-        } else if (++pending->retries >= NZ_PENDING_RETRIES) {
+        } else if (!nz_pending_ns_alive(pending)) {
+            atomic64_inc(&nz_deferred_dropped);
+            done = true;
+        } else if (++pending->retries >= NZ_PENDING_MAX_RETRIES) {
             atomic64_inc(&nz_deferred_timeouts);
             done = true;
         }
@@ -1269,6 +1287,8 @@ static int nz_status_show(struct seq_file *m, void *v) {
                atomic64_read(&nz_deferred_normalized));
     seq_printf(m, "deferred_timeouts=%llu\n",
                atomic64_read(&nz_deferred_timeouts));
+    seq_printf(m, "deferred_dropped=%llu\n",
+               atomic64_read(&nz_deferred_dropped));
     seq_printf(m, "inflight=%d\n", atomic_read(&nz_inflight));
     seq_printf(m, "last_errno=%d\n", atomic_read(&nz_last_errno));
     seq_printf(m, "last_pid=%d\n", nz_last_pid);

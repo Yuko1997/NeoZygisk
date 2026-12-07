@@ -68,12 +68,19 @@ std::vector<Module> ReadModules();
 uint32_t GetProcessFlags(uid_t uid);
 
 // Bits in the daemon's CacheMountNamespace reply, mirroring zygiskd's constants.
-enum : uint8_t { kNamespaceCachedClean = 1u << 0, kNamespaceCachedRoot = 1u << 1 };
+enum : uint8_t {
+    kNamespaceCachedClean = 1u << 0,
+    kNamespaceCachedRoot = 1u << 1,
+    /// The kernel mount guard owns cleanup, so the Clean view did not need a userspace
+    /// capture. Root is still captured for manager/granted-root re-entry.
+    kNamespaceCachedCleanByKernel = 1u << 2,
+};
 
-/// Asks the daemon to capture both namespace views from `pid`.
+/// Asks the daemon to prepare both namespace views from `pid`. When the kernel guard owns
+/// cleanup, the Clean view is reported as kernel-owned instead of being captured.
 ///
-/// Returns true only when the daemon proved both, so a caller can tell "isolated" from
-/// "not isolated" instead of assuming the capture worked.
+/// Returns true only when the daemon proved a usable Clean-or-kernel view and Root, so a
+/// caller can tell "isolated" from "not isolated" instead of assuming the capture worked.
 bool CacheMountNamespace(pid_t pid);
 
 /// Asks the daemon to unmount module mounts in `pid`'s own mount namespace, in place.
@@ -82,6 +89,12 @@ bool CacheMountNamespace(pid_t pid);
 /// forks afterwards inherits the cleaned one. Used when the target cannot unmount a mount
 /// itself. Returns true only when the daemon proved that nothing remains.
 bool CleanNamespaceInPlace(pid_t pid);
+
+/// The kernel mount guard is loaded and patched.
+bool KernelMountGuardActive();
+
+/// The kernel mount guard owns mount cleanup, so userspace Clean paths must be skipped.
+bool KernelMountGuardTakeover();
 
 int UpdateMountNamespace(MountNamespace type);
 

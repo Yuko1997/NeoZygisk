@@ -204,6 +204,27 @@ void test_cache_namespace_status(int listener) {
     });
     CHECK(zygiskd::CacheMountNamespace(4242));
     complete.join();
+
+    std::thread kernel_guard([&] {
+        auto client = accept_action(listener, SocketAction::CacheMountNamespace);
+        // The kernel guard replaces the clean capture; root is still captured.
+        require(socket_utils::write_u8(
+                client, zygiskd::kNamespaceCachedCleanByKernel | zygiskd::kNamespaceCachedRoot));
+    });
+    CHECK(zygiskd::CacheMountNamespace(4242));
+    kernel_guard.join();
+}
+
+void test_kernel_mount_guard_capabilities(int listener) {
+    section("kernel mount guard capabilities are visible to the injector");
+    std::thread server([&] {
+        auto client = accept_action(listener, SocketAction::GetCapabilities);
+        require(socket_utils::write_u32(client, (1u << 2) | (1u << 3)));
+    });
+    zygiskd::LoadCapabilities();
+    CHECK(zygiskd::KernelMountGuardActive());
+    CHECK(zygiskd::KernelMountGuardTakeover());
+    server.join();
 }
 
 void test_clean_namespace_status(int listener) {
@@ -244,6 +265,7 @@ int main() {
     test_module_fallback(listener);
     test_refresh_timeout(listener);
     test_cache_namespace_status(listener);
+    test_kernel_mount_guard_capabilities(listener);
     test_clean_namespace_status(listener);
     unlink(path.c_str());
     rmdir(directory);

@@ -9,7 +9,9 @@
 #include <vector>
 
 #include "event_loop.hpp"
+#include "lifecycle_events.hpp"
 #include "main.hpp"
+#include "neozygisk_lifecycle_uapi.h"
 #include "types.hpp"
 #include "zygote_abi.hpp"
 
@@ -137,6 +139,8 @@ public:
     void note_injection_activity();
     void notify_injection_failed();
     void track_steady_pid(pid_t pid);
+    void on_kernel_lifecycle_event(const nz_lifecycle_event &event);
+    void track_kernel_lifecycle_pid(pid_t pid);
     bool is_init_attached() const;
     bool is_steady_detach_pending() const;
     bool is_steady_attach_retry() const;
@@ -168,6 +172,8 @@ private:
 
     class SigChldHandler : public EventHandler {
     public:
+        enum class AdoptResult { Adopted, AlreadyGone, Failed };
+
         explicit SigChldHandler(AppMonitor &monitor) : monitor_(monitor) {}
         bool Init();
         int GetFd() override;
@@ -182,6 +188,7 @@ private:
         /// before its first stop event is handled, and a pid kept past that point would make
         /// `has_pending_candidates()` true for the rest of the boot.
         void prune_dead_candidates();
+        AdoptResult adopt_forked_child(pid_t pid);
         bool native_fallback_active() const { return native_zygote_fallback_; }
 
     private:
@@ -236,6 +243,7 @@ private:
     SigChldHandler ptrace_handler_;
     ZygoteAbiManager zygote_;
     LifecycleHandler lifecycle_handler_;
+    KernelLifecycleHandler kernel_lifecycle_handler_;
 
     // Private State
     TracingState tracing_state_;

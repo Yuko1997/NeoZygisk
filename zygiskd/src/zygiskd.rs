@@ -11,6 +11,7 @@
 
 use crate::constants::{DaemonCapabilities, DaemonSocketAction, ProcessFlags, ZKSU_VERSION};
 use crate::mount::{MountNamespace, MountNamespaceManager};
+use crate::mount_guard::{self, CleanupPolicy};
 use crate::utils::{self, UnixStreamExt};
 use crate::{constants, lp_select, root_impl};
 use anyhow::{Context as AnyhowContext, Result, bail};
@@ -41,6 +42,7 @@ const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bits in the `CacheMountNamespace` reply, mirrored by the loader.
 const CACHE_NAMESPACE_CLEAN: u8 = 1;
 const CACHE_NAMESPACE_ROOT: u8 = 2;
+const CACHE_NAMESPACE_CLEAN_BY_KERNEL: u8 = 4;
 
 struct Request {
     action: DaemonSocketAction,
@@ -86,6 +88,7 @@ struct AppContext {
     /// that asked for it, and kept for the rescans the daemon does on its own.
     ignore_disable: AtomicBool,
     mount_manager: Arc<MountNamespaceManager>,
+    mount_guard_policy: CleanupPolicy,
     /// Companions spawned and not yet waited for. A companion is a child of a daemon
     /// that never exits, so one that exits stays a zombie until `reap_companions` runs.
     pending_companions: Mutex<Vec<Child>>,
@@ -194,10 +197,14 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
     send_startup_info(&modules)?;
 
     let mount_manager = Arc::new(MountNamespaceManager::new());
+    let mount_guard_policy = CleanupPolicy::load();
+    let mount_guard = mount_guard::evaluate(mount_guard_policy);
+    info!("mount guard: {}", mount_guard.summary());
     let context = Arc::new(AppContext {
         modules: RwLock::new(Arc::new(modules)),
         ignore_disable: AtomicBool::new(false),
         mount_manager,
+        mount_guard_policy,
         pending_companions: Mutex::new(Vec::new()),
     });
     let listener = create_daemon_socket()?;
@@ -288,16 +295,27 @@ fn handle_connection(
         // subsequent app requests, and refresh acknowledges the published snapshot.
         DaemonSocketAction::CacheMountNamespace => {
             let pid = stream.read_u32()? as i32;
+            let guard = mount_guard::evaluate(context.mount_guard_policy);
+            let clean_by_kernel = guard.takeover;
             // Report each namespace separately, and never publish a capture that was not
             // proven: a caller that only received one of the two must not conclude that
             // the clean view exists.
-            let clean = context
-                .mount_manager
-                .save_mount_namespace(pid, MountNamespace::Clean);
+            //
+            // When the kernel guard owns cleanup, do not spend a helper process building
+            // a clean view that the loader will never request.
+            let clean = if clean_by_kernel {
+                None
+            } else {
+                Some(
+                    context
+                        .mount_manager
+                        .save_mount_namespace(pid, MountNamespace::Clean),
+                )
+            };
             let root = context
                 .mount_manager
                 .save_mount_namespace(pid, MountNamespace::Root);
-            if let Err(e) = &clean {
+            if let Some(Err(e)) = &clean {
                 warn!("Clean mount namespace is unavailable: {e:#}");
             }
             if let Err(e) = &root {
@@ -306,7 +324,10 @@ fn handle_connection(
             // The first capture of a boot runs before vold mounts the primary user's
             // storage; publishing that view would hide internal storage from every app.
             // Keep the platform view for now and publish a clean one once it settles.
-            if clean.is_err() && context.mount_manager.begin_retry() {
+            if !clean_by_kernel
+                && clean.as_ref().is_some_and(|value| value.is_err())
+                && context.mount_manager.begin_retry()
+            {
                 let manager = Arc::clone(&context.mount_manager);
                 let spawned = thread::Builder::new()
                     .name("mount-retry".to_owned())
@@ -331,7 +352,9 @@ fn handle_connection(
                 }
             }
             let mut status = 0u8;
-            if clean.is_ok() {
+            if clean_by_kernel {
+                status |= CACHE_NAMESPACE_CLEAN_BY_KERNEL;
+            } else if clean.as_ref().is_some_and(|value| value.is_ok()) {
                 status |= CACHE_NAMESPACE_CLEAN;
             }
             if root.is_ok() {
@@ -341,6 +364,17 @@ fn handle_connection(
         }
         DaemonSocketAction::CleanNamespace => {
             let pid = stream.read_u32()? as i32;
+            let guard = mount_guard::evaluate(context.mount_guard_policy);
+            if guard.takeover {
+                // The namespace was created under the kernel guard, so the userspace
+                // helper would only repeat work the kernel already owns.
+                info!(
+                    "kernel mount guard owns cleanup; skipping userspace clean for pid {}",
+                    pid
+                );
+                stream.write_u8(1)?;
+                return Ok(());
+            }
             // In-place, so the caller keeps its own namespace and every child it forks
             // afterwards inherits the cleaned view. Boot-only: the zygote asks when its
             // own credential cannot unmount a mount it owns.
@@ -403,6 +437,13 @@ fn handle_connection(
             let mut capabilities = DaemonCapabilities::BATCH_MODULES;
             if root_impl::supports_local_ksu_flags() {
                 capabilities |= DaemonCapabilities::LOCAL_KSU_FLAGS;
+            }
+            let guard = mount_guard::evaluate(context.mount_guard_policy);
+            if guard.active {
+                capabilities |= DaemonCapabilities::KERNEL_MNT_GUARD;
+            }
+            if guard.takeover {
+                capabilities |= DaemonCapabilities::KERNEL_MNT_GUARD_TAKEOVER;
             }
             stream.write_u32(capabilities.bits())?;
         }
@@ -770,6 +811,15 @@ fn compute_process_flags(uid: i32) -> ProcessFlags {
 
 fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
     let namespace_type = MountNamespace::try_from(stream.read_u8()?)?;
+    if namespace_type == MountNamespace::Clean
+        && mount_guard::evaluate(context.mount_guard_policy).takeover
+    {
+        // The loader should have skipped this request. Answer "not available" rather than
+        // preserving a stale clean view that no longer matches the module set.
+        debug!("kernel mount guard owns cleanup; refusing to send a Clean namespace fd");
+        stream.write_u8(0)?;
+        return Ok(());
+    }
     if let Some(fd) = context.mount_manager.get_namespace_fd(namespace_type) {
         // Namespace is already cached, send the FD to the client.
         // SUCCESS: Send Status '1', then the FD.
@@ -948,6 +998,7 @@ mod tests {
             modules: RwLock::new(Arc::new(modules)),
             ignore_disable: AtomicBool::new(false),
             mount_manager: Arc::new(MountNamespaceManager::new()),
+            mount_guard_policy: CleanupPolicy::Auto,
             pending_companions: Mutex::new(Vec::new()),
         }
     }

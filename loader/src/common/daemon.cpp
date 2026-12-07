@@ -28,6 +28,8 @@ namespace {
 // hooks, so zygote children inherit an immutable copy without opening any driver FD.
 constexpr uint32_t kCapabilityBatchModules = 1u << 0;
 constexpr uint32_t kCapabilityLocalKsuFlags = 1u << 1;
+constexpr uint32_t kCapabilityKernelMntGuard = 1u << 2;
+constexpr uint32_t kCapabilityKernelMntGuardTakeover = 1u << 3;
 std::atomic<uint32_t> daemon_capabilities{0};
 
 template <typename T>
@@ -180,9 +182,21 @@ bool CacheMountNamespace(pid_t pid) {
     if (!send_request(fd, SocketAction::CacheMountNamespace, static_cast<uint32_t>(pid))) {
         return false;
     }
-    // A daemon that could not prove both views answers with a partial mask; one from an
-    // older build closes the socket, which reads as 0 and therefore as "not proven".
-    return socket_utils::read_u8(fd) == (kNamespaceCachedClean | kNamespaceCachedRoot);
+    // A daemon that could not prove a usable view answers with a partial mask; one from an
+    // older build closes the socket, which reads as 0 and therefore as "not proven". When
+    // the kernel guard owns cleanup, the clean bit is replaced by the by-kernel bit.
+    const uint8_t status = socket_utils::read_u8(fd);
+    const bool clean = (status & (kNamespaceCachedClean | kNamespaceCachedCleanByKernel)) != 0;
+    return clean && (status & kNamespaceCachedRoot) != 0;
+}
+
+bool KernelMountGuardActive() {
+    return (daemon_capabilities.load(std::memory_order_relaxed) & kCapabilityKernelMntGuard) != 0;
+}
+
+bool KernelMountGuardTakeover() {
+    return (daemon_capabilities.load(std::memory_order_relaxed) &
+            kCapabilityKernelMntGuardTakeover) != 0;
 }
 
 bool CleanNamespaceInPlace(pid_t pid) {

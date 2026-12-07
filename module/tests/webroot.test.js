@@ -168,6 +168,65 @@ test("status command uses the configured work directory and module id", () => {
   assert.match(command, /\/data\/system\/neozygisk\/status/);
 });
 
+test("kernel module status is parsed", () => {
+  const { context } = loadScript("script.js");
+  const parsed = context.parseKernelModuleStatus(
+    [
+      "lifecycle:",
+      "state=loaded",
+      "enabled=1",
+      "fork_events=907",
+      "exec_events=1",
+      "exit_events=13",
+      "dropped=0",
+      "tracked=2",
+      "path_hide:",
+      "state=resolved",
+      "enabled=1",
+      "hidden=2",
+      "allowed=8",
+      "errors=0",
+      "mnt_guard:",
+      "state=loaded",
+      "enabled=1",
+      "patched=1",
+      "normalize=1",
+      "calls=42",
+      "namespaces=40",
+      "mounts_privatized=120",
+      "normalize_failures=0",
+      "residual_mounts=0",
+      "loaded:",
+      "neozygisk_lifecycle",
+      "neozygisk_path_hide",
+    ].join("\n"),
+  );
+
+  assert.equal(parsed.lifecycle.state, "loaded");
+  assert.equal(parsed.lifecycle.fork_events, "907");
+  assert.equal(parsed.path_hide.state, "resolved");
+  assert.equal(parsed.path_hide.hidden, "2");
+  assert.equal(parsed.mnt_guard.state, "loaded");
+  assert.equal(parsed.mnt_guard.patched, "1");
+  assert.equal(parsed.mnt_guard.mounts_privatized, "120");
+  assert.equal(parsed.loaded.has("neozygisk_lifecycle"), true);
+  assert.equal(parsed.loaded.has("neozygisk_path_hide"), true);
+});
+
+test("kernel status command reads the optional proc entries", () => {
+  const { context } = loadScript("script.js");
+  const command = context.unifiedStatusCommand();
+  assert.match(command, /\/proc\/neozygisk_lifecycle_status/);
+  assert.match(command, /\/proc\/neozygisk_path_hide/);
+  assert.match(command, /\/proc\/neozygisk_mnt_guard\/status/);
+});
+
+test("the UI exposes a mount guard status row", () => {
+  const html = fs.readFileSync(path.join(WEBROOT, "index.html"), "utf8");
+  assert.match(html, /id="v-k-mnt-guard"/);
+  assert.match(html, /data-i18n="kernel_mnt_guard"/);
+});
+
 test("callback bridge is invoked exactly once", async () => {
   const { context, timers, window } = loadScript("kernelsu.js");
   let calls = 0;

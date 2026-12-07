@@ -29,6 +29,8 @@ target_link_libraries(zygisk log common lsplt_static)
 file(GLOB PTRACER_SRC_LIST CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/ptracer/*.cpp")
 add_executable(libzygisk_ptrace.so ${PTRACER_SRC_LIST})
 target_include_directories(libzygisk_ptrace.so PRIVATE include)
+target_include_directories(libzygisk_ptrace.so PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel_module")
 target_link_libraries(libzygisk_ptrace.so log common)
 if(NEOZYGISK_PTRACE_INTERNAL_LOG)
     target_compile_definitions(libzygisk_ptrace.so PRIVATE NEOZYGISK_PTRACE_INTERNAL_LOG)

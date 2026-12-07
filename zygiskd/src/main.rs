@@ -80,6 +80,7 @@ mod companion;
 mod constants;
 mod dl;
 mod mount;
+mod mount_guard;
 mod root_impl;
 mod utils;
 mod zygiskd;

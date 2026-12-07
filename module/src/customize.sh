@@ -106,6 +106,7 @@ extract "$ZIPFILE" 'post-fs-data.sh' "$MODPATH"
 extract "$ZIPFILE" 'late-load.sh'    "$MODPATH"
 extract "$ZIPFILE" 'service.sh'      "$MODPATH"
 extract "$ZIPFILE" 'uninstall.sh'    "$MODPATH"
+extract "$ZIPFILE" 'kernel-modules.conf' "$MODPATH"
 mv "$TMPDIR/sepolicy.rule" "$MODPATH"
 
 ui_print "- Extracting WebUI files"
@@ -178,11 +179,21 @@ elif [ "$ARCH" = "arm64" ]; then
   mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 fi
 
+if [ "$ARCH" = "arm64" ] &&
+  unzip -l "$ZIPFILE" 'kernel/arm64/neozygisk_kernel.ko' 2>/dev/null |
+  grep -q 'neozygisk_kernel.ko'; then
+  ui_print "- Extracting arm64 kernel module"
+  mkdir -p "$MODPATH/kernel"
+  rm -f "$MODPATH/kernel/neozygisk_lifecycle.ko" "$MODPATH/kernel/neozygisk_path_hide.ko"
+  extract "$ZIPFILE" 'kernel/arm64/neozygisk_kernel.ko' "$MODPATH/kernel" true
+fi
+
 ui_print "- Setting permissions"
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/lib64" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
+[ -d "$MODPATH/kernel" ] && set_perm_recursive "$MODPATH/kernel" 0 0 0755 0644
 
 # The one script meant to be run by hand; the rest are sourced or started by a manager.
 set_perm "$MODPATH/late-load.sh" 0 0 0755

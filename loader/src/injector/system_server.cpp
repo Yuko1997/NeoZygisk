@@ -146,9 +146,10 @@ void* run_system_server_hooks(void*) {
     ctx.flags |= SERVER_FORK_AND_SPECIALIZE;
     ctx.server_specialize_pre();
 
-    // The daemon hands Clean and Root namespace snapshots to specializing apps, and takes
-    // them from system_server. A live system_server never unshares, so it is the same
-    // namespace nativeForkSystemServer_pre snapshots on the normal path.
+    // The daemon hands Clean (or kernel-owned) and Root namespace snapshots to
+    // specializing apps, and takes them from system_server. A live system_server never
+    // unshares, so it is the same namespace nativeForkSystemServer_pre snapshots on the
+    // normal path.
     if (!zygiskd::CacheMountNamespace(getpid())) {
         LOGW("mount namespace isolation is unavailable; this boot keeps the platform view");
     }

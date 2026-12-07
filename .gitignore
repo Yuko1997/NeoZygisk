@@ -40,6 +40,9 @@ target/
 *.swp
 *.swo
 
+# P2.1 build evidence is part of the kernel prebuilt payload
+!kernel_module/prebuilt/arm64/build.log
+
 # Locally built packages
 /*.apk
 /*.zip
@@ -51,3 +54,4 @@ desktop.ini
 Thumbs.db
 ._*
 zygiskd/target/
+AGENTS.md

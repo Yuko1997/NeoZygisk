@@ -89,6 +89,26 @@
         </div>
       </section>
 
+      <section class="card" aria-labelledby="h-kernel">
+        <h2 class="card-title" id="h-kernel" data-i18n="kernel_modules">Kernel modules</h2>
+        <div class="status-row">
+          <span class="label" data-i18n="kernel_lifecycle">Lifecycle events</span>
+          <span class="value" id="v-k-lifecycle">-</span>
+        </div>
+        <div class="status-row">
+          <span class="label" data-i18n="kernel_path_hide">Path hiding</span>
+          <span class="value" id="v-k-path-hide">-</span>
+        </div>
+        <div class="status-row">
+          <span class="label" data-i18n="kernel_mnt_guard">Mount guard</span>
+          <span class="value" id="v-k-mnt-guard">-</span>
+        </div>
+        <p class="kernel-detail mono" id="v-k-detail">-</p>
+        <p class="info-text" data-i18n="kernel_modules_hint">
+          Optional arm64 modules. Missing modules keep the userspace polling fallback.
+        </p>
+      </section>
+
       <section class="card" aria-labelledby="h-modules">
         <div class="card-title-row">
           <h2 class="card-title" id="h-modules" data-i18n="modules">Active modules</h2>

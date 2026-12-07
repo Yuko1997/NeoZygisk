@@ -234,6 +234,7 @@ AppMonitor::AppMonitor()
       zygote_(*this, false),
 #endif
       lifecycle_handler_(*this),
+      kernel_lifecycle_handler_(*this),
       tracing_state_(TRACING) {
 }
 
@@ -445,6 +446,11 @@ void AppMonitor::run() {
         return;
     }
     event_loop_.RegisterHandler(lifecycle_handler_, EPOLLIN | EPOLLET);
+    if (!kernel_lifecycle_handler_.Init()) {
+        LOGW("could not prepare the kernel lifecycle event source");
+    } else if (kernel_lifecycle_handler_.available()) {
+        event_loop_.RegisterHandler(kernel_lifecycle_handler_, EPOLLIN | EPOLLET);
+    }
     event_loop_.Loop();
 }
 
@@ -580,6 +586,54 @@ void AppMonitor::notify_injection_failed() {
         LOGW("steady state: injection failed repeatedly; keeping init attached");
     }
     update_status();
+}
+
+void AppMonitor::track_kernel_lifecycle_pid(pid_t pid) {
+    kernel_lifecycle_handler_.TrackPid(pid);
+}
+
+void AppMonitor::on_kernel_lifecycle_event(const nz_lifecycle_event &event) {
+    if (tracing_state_ != TRACING) return;
+
+    switch (event.type) {
+    case NZ_LIFECYCLE_EVENT_FORK:
+        // The kernel reports init and stub-zygote forks. While init is still attached,
+        // PTRACE_O_TRACEFORK owns this race and the event is redundant.
+        //
+        // A stub zygote is itself traced after promotion, so its fork of the real zygote
+        // reaches us through PTRACE_O_TRACEFORK. Only init's own children need the early
+        // seize path; adopting the stub's child here would race that attachment.
+        if (event.pid <= 1 || event.ppid != 1 || init_attached_) return;
+        switch (ptrace_handler_.adopt_forked_child(event.pid)) {
+        case SigChldHandler::AdoptResult::Adopted:
+            LOGV("kernel lifecycle: adopted forked child %d (%.*s) before exec", event.pid,
+                 NZ_LIFECYCLE_COMM_LEN, event.comm);
+            return;
+        case SigChldHandler::AdoptResult::AlreadyGone:
+            // The child exec'd or exited before we could seize it. Let the existing
+            // steady-state scan attach to the running zygote or restart zygote_next.
+            steady_next_scan_ms_ = 0;
+            return;
+        case SigChldHandler::AdoptResult::Failed:
+            LOGW("kernel lifecycle: could not adopt %d; scheduling recovery", event.pid);
+            request_start();
+            steady_rearm_at_ms_ = monotonic_ms() + 1000;
+            steady_next_scan_ms_ = 0;
+            steady_rearm_attempts_ = 0;
+            note_injection_activity();
+            update_status();
+            return;
+        }
+        return;
+    case NZ_LIFECYCLE_EVENT_EXEC:
+    case NZ_LIFECYCLE_EVENT_EXIT:
+        // A zygote exec or exit may have raced the periodic scan. The next lifecycle tick
+        // is at most 250ms away and will rearm or restart it through the existing paths.
+        steady_next_scan_ms_ = 0;
+        return;
+    default:
+        return;
+    }
 }
 
 void AppMonitor::track_steady_pid(pid_t pid) {
@@ -760,6 +814,9 @@ bool AppMonitor::retry_steady_tracking() {
 void AppMonitor::scan_steady_state(long long now_ms) {
     if (steady_rearm_at_ms_ != 0 || zygote_.has_async_injectors()) return;
     const auto scan = scan_steady_processes();
+    for (const pid_t pid : scan.zygotes) {
+        kernel_lifecycle_handler_.TrackPid(pid);
+    }
     // A zygote_next that starts while init is not traced cannot produce the exec event its
     // one-shot cleanup needs. Restart it once; init is traced again and catches the new one.
     const bool cleanup_handled = native_cleanup_handled_for_boot();
@@ -1249,6 +1306,37 @@ void AppMonitor::SigChldHandler::prune_dead_candidates() {
     }
 }
 
+AppMonitor::SigChldHandler::AdoptResult
+AppMonitor::SigChldHandler::adopt_forked_child(pid_t pid) {
+    if (pid <= 1) return AdoptResult::AlreadyGone;
+    // With init attached, PTRACE_O_TRACEFORK will auto-attach the child and the normal
+    // discovery path will handle it. Seizing it here would race that path for the same pid.
+    if (monitor_.is_init_attached()) return AdoptResult::Adopted;
+    if (process_.count(pid) != 0 || stub_processes_.count(pid) != 0) {
+        return AdoptResult::Adopted;
+    }
+
+    // Only a child that still points at its parent's image is safely pre-exec. If it has
+    // already exec'd, PTRACE_O_TRACEEXEC cannot replay that event, so leave it to the
+    // steady-state scan/rearm path instead of parking a candidate that will never resolve.
+    const std::string program = get_program(pid);
+    if (!program.empty() && program != "/system/bin/init" && program != "/init" &&
+        program.find("stub_zygote") == std::string::npos) {
+        return AdoptResult::AlreadyGone;
+    }
+
+    if (ptrace(PTRACE_SEIZE, pid, 0, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC) == -1) {
+        const int error = errno;
+        if (error == ESRCH) return AdoptResult::AlreadyGone;
+        LOGW("kernel lifecycle: seize %d failed: %s", pid, strerror(error));
+        return AdoptResult::Failed;
+    }
+
+    process_.insert(pid);
+    LOGV("kernel lifecycle: seized %d while init is detached", pid);
+    return AdoptResult::Adopted;
+}
+
 /**
  * @brief Evaluates the state of processes waiting to execute a program.
  *
@@ -1332,6 +1420,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
             LOGI("detected stub zygote at %d, promoting to parent monitor", pid);
             stub_processes_.insert(pid);
             monitor_.track_steady_pid(pid);
+            monitor_.track_kernel_lifecycle_pid(pid);
 
             // Upgrade tracing options to catch when it forks the real zygote.
             ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC);
@@ -1354,6 +1443,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
         if (!is_app_zygote && !is_native_zygote) {
             break;  // Irrelevant program, exit block and return false.
         }
+        monitor_.track_kernel_lifecycle_pid(pid);
 
         // Android 17's native zygote cannot be injected into. Its mount
         // namespace is repaired in place, while the target is stopped.

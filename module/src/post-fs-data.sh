@@ -1,6 +1,7 @@
 #!/system/bin/sh
 
 DEBUG=@DEBUG@
+MODDIR=${0%/*}
 
 # Debug builds capture every Android log buffer from the earliest module stage.
 # Keep a bounded set of rotated files so an unattended boot cannot fill storage.
@@ -24,6 +25,47 @@ if [ "$DEBUG" = true ]; then
   echo $! >"$DEBUG_LOG_PID"
   (sleep 1; chmod 0664 "$DEBUG_LOG_DIR"/neozygisk-full.log* "$DEBUG_LOG_PID" 2>/dev/null) &
   log -p i -t NeoZygisk "started full debug log capture in $DEBUG_LOG_DIR"
+fi
+
+# Kernel modules are optional: a kernel that rejects them must not block the boot. The
+# lifecycle source is loaded before the tracer starts the monitor so the monitor can open
+# /proc/neozygisk_lifecycle during its first initialization.
+kernel_setting() {
+  key=$1
+  fallback=$2
+  value=
+  if [ -f "$MODDIR/kernel-modules.conf" ]; then
+    value=$(sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p" \
+      "$MODDIR/kernel-modules.conf" | tail -n 1)
+  fi
+  [ -n "$value" ] || value=$fallback
+  echo "$value"
+}
+
+load_kernel_module() {
+  name=$1
+  path=$2
+  shift 2
+  if [ ! -f "$path" ]; then
+    log -p w -t NeoZygisk "kernel module $name is not packaged"
+    return 0
+  fi
+  if insmod "$path" "$@" 2>/dev/null; then
+    log -p i -t NeoZygisk "loaded kernel module $name"
+  else
+    log -p w -t NeoZygisk "could not load kernel module $name"
+  fi
+}
+
+lifecycle=$(kernel_setting lifecycle 1)
+path_hide=$(kernel_setting path_hide 1)
+mnt_guard=$(kernel_setting mnt_guard 0)
+
+if [ "$lifecycle" = "1" ] || [ "$path_hide" = "1" ] || [ "$mnt_guard" = "1" ]; then
+  load_kernel_module neozygisk_kernel "$MODDIR/kernel/neozygisk_kernel.ko" \
+    lifecycle="$lifecycle" path_hide="$path_hide" mnt_guard="$mnt_guard"
+else
+  log -p i -t NeoZygisk "all kernel features are disabled"
 fi
 
 # A shim: the rules live in the tracer, which a manager cannot call directly because it

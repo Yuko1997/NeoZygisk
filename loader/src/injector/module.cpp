@@ -542,7 +542,11 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
     LOGV("pre forkAndSpecialize [%s]", process);
     flags |= APP_FORK_AND_SPECIALIZE;
 
-    if (!g_hook->zygote_unmounted && g_hook->zygote_traces.size() == 0) {
+    if (zygiskd::KernelMountGuardTakeover()) {
+        // The kernel guard cleans every new mount namespace before it is installed, so a
+        // second unmount pass here would only repeat work and add boot latency.
+        LOGV("kernel mount guard owns cleanup; skipping userspace zygote unmount");
+    } else if (!g_hook->zygote_unmounted && g_hook->zygote_traces.size() == 0) {
         info_flags = zygiskd::GetProcessFlags(args.app->uid);
 
         g_hook->zygote_traces = check_zygote_traces(info_flags);
@@ -598,6 +602,12 @@ void ZygiskContext::nativeForkAndSpecialize_post() {
 bool ZygiskContext::update_mount_namespace(zygiskd::MountNamespace namespace_type) {
     const char *type_str = (namespace_type == zygiskd::MountNamespace::Clean ? "Clean" : "Root");
     LOGV("updating mount namespace to type %s", type_str);
+
+    if (namespace_type == zygiskd::MountNamespace::Clean &&
+        zygiskd::KernelMountGuardTakeover()) {
+        LOGV("kernel mount guard owns cleanup; skipping the Clean namespace fd");
+        return true;
+    }
 
     int ns_fd = zygiskd::UpdateMountNamespace(namespace_type);
 

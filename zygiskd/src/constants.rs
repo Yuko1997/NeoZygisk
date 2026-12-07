@@ -70,6 +70,12 @@ bitflags! {
     pub struct DaemonCapabilities: u32 {
         const BATCH_MODULES = 1 << 0;
         const LOCAL_KSU_FLAGS = 1 << 1;
+        /// The kernel mount guard is loaded and patched. It may still leave the
+        /// module mounts to userspace.
+        const KERNEL_MNT_GUARD = 1 << 2;
+        /// The kernel mount guard owns mount cleanup for new namespaces; the loader may
+        /// skip the userspace Clean FD and in-place unmount paths.
+        const KERNEL_MNT_GUARD_TAKEOVER = 1 << 3;
     }
 }
 

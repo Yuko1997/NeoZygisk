@@ -99,6 +99,13 @@ androidComponents.onVariants { variant ->
         into("lib") {
             from(project(":loader").layout.buildDirectory.dir("intermediates/stripped_native_libs/$variantLowered/strip${variantCapped}DebugSymbols/out/lib"))
         }
+        val kernelPrebuilt = file("${rootProject.projectDir}/kernel_module/prebuilt")
+        if (kernelPrebuilt.isDirectory) {
+            from(kernelPrebuilt) {
+                into("kernel")
+                include("**/*")
+            }
+        }
 
         doLast {
             // ksud before v1.0.1 parses sepolicy.rule strictly with no notion of

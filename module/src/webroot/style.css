@@ -513,6 +513,22 @@ svg {
   line-height: 1.55;
 }
 
+.kernel-detail {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--sunk);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+.kernel-detail + .info-text {
+  margin-top: 8px;
+}
+
 .card.compact {
   padding-top: 4px;
   padding-bottom: 4px;

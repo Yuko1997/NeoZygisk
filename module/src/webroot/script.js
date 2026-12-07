@@ -62,6 +62,15 @@ const I18N = {
     reloaded: "Reloaded",
     load_failed: "Failed to read module status",
     bridge_missing: "No supported WebUI bridge detected",
+    kernel_modules: "Kernel modules",
+    kernel_lifecycle: "Lifecycle events",
+    kernel_path_hide: "Path hiding",
+    kernel_mnt_guard: "Mount guard",
+    loaded: "Loaded",
+    not_loaded: "Not loaded",
+    disabled: "Disabled",
+    waiting: "Waiting",
+    kernel_modules_hint: "Optional arm64 modules. Missing modules keep the userspace polling fallback.",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk reads the root manager's per-app unmount policy. Set App Profile or Configure DenyList on the apps that must not see root or module mounts.",
   },
@@ -104,6 +113,15 @@ const I18N = {
     reloaded: "已重新整理",
     load_failed: "讀取模組狀態失敗",
     bridge_missing: "找不到支援的 WebUI bridge",
+    kernel_modules: "核心模組",
+    kernel_lifecycle: "生命週期事件",
+    kernel_path_hide: "路徑隱藏",
+    kernel_mnt_guard: "掛載隔離",
+    loaded: "已載入",
+    not_loaded: "未載入",
+    disabled: "已停用",
+    waiting: "等待中",
+    kernel_modules_hint: "選用的 arm64 核心模組；未載入時仍保留使用者態輪詢恢復。",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 讀取 Root 管理器的按應用卸載策略。請在 App Profile 或 DenyList 設定不應看到 Root/模組掛載的應用。",
   },
@@ -146,6 +164,15 @@ const I18N = {
     reloaded: "已刷新",
     load_failed: "读取模块状态失败",
     bridge_missing: "找不到支持的 WebUI bridge",
+    kernel_modules: "内核模块",
+    kernel_lifecycle: "生命周期事件",
+    kernel_path_hide: "路径隐藏",
+    kernel_mnt_guard: "挂载隔离",
+    loaded: "已加载",
+    not_loaded: "未加载",
+    disabled: "已停用",
+    waiting: "等待中",
+    kernel_modules_hint: "可选的 arm64 内核模块；未加载时仍保留用户态轮询恢复。",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 读取 Root 管理器的按应用卸载策略。请在 App Profile 或 DenyList 中配置不应看到 Root/模块挂载的应用。",
   },
@@ -243,6 +270,42 @@ function parseStatusProp(text) {
   return status;
 }
 
+function parseKernelModuleStatus(text) {
+  const parsed = { lifecycle: null, path_hide: null, mnt_guard: null, loaded: new Set() };
+  let current = null;
+  String(text || "").split(/\r?\n/).forEach((raw) => {
+    const line = raw.trim();
+    if (!line) return;
+    if (line === "lifecycle:") {
+      current = "lifecycle";
+      parsed.lifecycle = {};
+      return;
+    }
+    if (line === "path_hide:") {
+      current = "path_hide";
+      parsed.path_hide = {};
+      return;
+    }
+    if (line === "mnt_guard:") {
+      current = "mnt_guard";
+      parsed.mnt_guard = {};
+      return;
+    }
+    if (line === "loaded:") {
+      current = "loaded";
+      return;
+    }
+    if (current === "loaded") {
+      const name = line.split(/\s+/)[0];
+      if (name) parsed.loaded.add(name);
+      return;
+    }
+    const match = line.match(/^([A-Za-z0-9_]+)=(.*)$/);
+    if (match && current) parsed[current][match[1].toLowerCase()] = match[2].trim();
+  });
+  return parsed;
+}
+
 function escapeHtml(text) {
   return String(text)
     .replace(/&/g, "&amp;")
@@ -291,6 +354,7 @@ function parseSectionOutput(stdout) {
     rom: decodeBase64Utf8(sections.ROM || ""),
     device: decodeBase64Utf8(sections.DEVICE || ""),
     modules: decodeBase64Utf8(sections.MODULES || ""),
+    kernel: decodeBase64Utf8(sections.KERNEL || ""),
   };
 }
 
@@ -353,6 +417,23 @@ function unifiedStatusCommand() {
     '      cat "$d/module.prop" 2>/dev/null',
     "      echo",
     "    done",
+    "  } | base64",
+    '  echo "---KERNEL---"',
+    "  {",
+    '    if [ -r /proc/neozygisk_lifecycle_status ]; then',
+    '      echo "lifecycle:"',
+    '      cat /proc/neozygisk_lifecycle_status 2>/dev/null',
+    "    fi",
+    '    if [ -r /proc/neozygisk_path_hide ]; then',
+    '      echo "path_hide:"',
+    '      cat /proc/neozygisk_path_hide 2>/dev/null',
+    "    fi",
+    '    if [ -r /proc/neozygisk_mnt_guard/status ]; then',
+    '      echo "mnt_guard:"',
+    '      cat /proc/neozygisk_mnt_guard/status 2>/dev/null',
+    "    fi",
+    '    echo "loaded:"',
+    "    grep -E '^neozygisk_(lifecycle|path_hide) ' /proc/modules 2>/dev/null | awk '{print $1}'",
     "  } | base64",
     "}",
     "dump_all",
@@ -471,6 +552,7 @@ function buildSnapshot(sections) {
     rom: parseProp(sections.rom),
     device: parseProp(sections.device),
     modules: parseModuleScan(sections.modules),
+    kernel: parseKernelModuleStatus(sections.kernel),
   };
 }
 
@@ -496,13 +578,107 @@ function renderModules(modules) {
   `).join("");
 }
 
+function setKernelModuleState(id, loaded, enabled, waiting, error = false) {
+  const element = $(id);
+  element.className = "value";
+  if (!loaded) {
+    element.textContent = t("not_loaded");
+    return;
+  }
+  if (error) {
+    element.textContent = t("unclean");
+    element.classList.add("value-danger");
+    return;
+  }
+  if (waiting) {
+    element.textContent = t("waiting");
+    element.classList.add("value-warn");
+    return;
+  }
+  if (String(enabled) === "0") {
+    element.textContent = `${t("loaded")} · ${t("disabled")}`;
+    element.classList.add("value-warn");
+    return;
+  }
+  element.textContent = t("loaded");
+  element.classList.add("value-good");
+}
+
+function renderKernelModules(kernel) {
+  const lifecycle = kernel && kernel.lifecycle ? kernel.lifecycle : null;
+  const pathHide = kernel && kernel.path_hide ? kernel.path_hide : null;
+  const mntGuard = kernel && kernel.mnt_guard ? kernel.mnt_guard : null;
+  const loaded = kernel && kernel.loaded ? kernel.loaded : new Set();
+  const lifecycleLoaded =
+    Boolean(lifecycle && lifecycle.state === "loaded") || loaded.has("neozygisk_lifecycle");
+  const pathHideLoaded =
+    Boolean(pathHide && pathHide.state) || loaded.has("neozygisk_path_hide");
+  const mntGuardLoaded =
+    Boolean(mntGuard && mntGuard.state) ||
+    loaded.has("neozygisk_mnt_guard");
+  const mntGuardEnabled = mntGuard && mntGuard.state === "disabled"
+    ? "0"
+    : (mntGuard ? mntGuard.enabled : "1");
+
+  setKernelModuleState("v-k-lifecycle", lifecycleLoaded, lifecycle ? lifecycle.enabled : "1", false);
+  setKernelModuleState(
+    "v-k-path-hide",
+    pathHideLoaded,
+    pathHide ? pathHide.enabled : "1",
+    Boolean(pathHide && pathHide.state === "waiting"),
+  );
+  setKernelModuleState(
+    "v-k-mnt-guard",
+    mntGuardLoaded,
+    mntGuardEnabled,
+    false,
+    Boolean(mntGuard && mntGuard.state === "error"),
+  );
+
+  const detail = [];
+  if (lifecycleLoaded && lifecycle) {
+    detail.push(
+      `fork=${lifecycle.fork_events || "-"} exec=${lifecycle.exec_events || "-"} ` +
+      `exit=${lifecycle.exit_events || "-"} tracked=${lifecycle.tracked || "-"} ` +
+      `dropped=${lifecycle.dropped || "0"}`,
+    );
+  } else {
+    detail.push(`${t("kernel_lifecycle")}: ${t("not_loaded")}`);
+  }
+  if (pathHideLoaded && pathHide) {
+    detail.push(
+      `state=${pathHide.state || "-"} hidden=${pathHide.hidden || "0"} ` +
+      `allowed=${pathHide.allowed || "0"} errors=${pathHide.errors || "0"}`,
+    );
+  } else {
+    detail.push(`${t("kernel_path_hide")}: ${t("not_loaded")}`);
+  }
+  if (mntGuardLoaded && mntGuard) {
+    detail.push(
+      `mnt_guard: state=${mntGuard.state || "-"} takeover=${mntGuard.takeover || "0"} ` +
+      `mode=${mntGuard.patch_mode || "-"} patched=${mntGuard.patched || "-"} ` +
+      `normalize=${mntGuard.normalize || "-"} calls=${mntGuard.calls || "0"} ` +
+      `namespaces=${mntGuard.namespaces || "0"} privatized=${mntGuard.mounts_privatized || "0"} ` +
+      `removed=${mntGuard.mounts_removed || "0"} ` +
+      `failures=${mntGuard.normalize_failures || "0"}/${mntGuard.unmount_failures || "0"} ` +
+      `residual=${mntGuard.residual_mounts || "0"} ` +
+      `lock=${mntGuard.lock_namespace_sem_self_held || "0"}/` +
+      `${mntGuard.lock_namespace_sem_other_held || "0"}/` +
+      `${mntGuard.lock_mount_hash_held || "0"}`,
+    );
+  } else {
+    detail.push(`${t("kernel_mnt_guard")}: ${t("not_loaded")}`);
+  }
+  $("v-k-detail").textContent = detail.join("\n");
+}
+
 function renderOverview() {
   if (!snapshot) {
     renderFailure();
     return;
   }
 
-  const { prop, status, root, rom, device, modules } = snapshot;
+  const { prop, status, root, rom, device, modules, kernel } = snapshot;
   const rootText = formatRootInfo(root);
   const romText = formatRomInfo(rom);
 
@@ -526,6 +702,7 @@ function renderOverview() {
   if (hasRestart) renderStatus("v-restart", status.restart);
   renderHero(overallTone(status));
 
+  renderKernelModules(kernel);
   renderModules(modules);
 }
 
@@ -543,6 +720,7 @@ function renderFailure() {
   $("v-kernel").textContent = "-";
   $("v-sdk").textContent = "-";
   $("v-abi").textContent = "-";
+  renderKernelModules(null);
   renderModules([]);
 }
 

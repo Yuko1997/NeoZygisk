@@ -115,7 +115,9 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
         }
         bool is_zygote_clean = g_hook->zygote_unmounted && g_hook->zygote_traces.size() == 0;
         if (should_unmount && !is_zygote_clean) {
-            if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean)) {
+            if (zygiskd::KernelMountGuardTakeover()) {
+                LOGV("kernel mount guard owns cleanup; keeping the post-unshare view");
+            } else if (!ZygiskContext::update_mount_namespace(zygiskd::MountNamespace::Clean)) {
                 LOGW("could not enter the clean mount namespace; module mounts stay visible "
                      "to this process");
             }

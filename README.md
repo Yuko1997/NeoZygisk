@@ -4,6 +4,13 @@ NeoZygisk is a Zygisk implementation built on
 [`ptrace`](https://man7.org/linux/man-pages/man2/ptrace.2.html). It provides the Zygisk module API for APatch and
 KernelSU and can replace Magisk's built-in Zygisk on supported devices.
 
+> [!IMPORTANT]
+> Starting with commit [4801182](https://github.com/Yuko1997/NeoZygisk/commit/4801182aa0b66344666b11422e4a3eec1727bc40),
+> this branch introduces kernel-space code: a loadable module that hooks `copy_mnt_ns` to normalize and filter mount
+> namespaces, hides `/data/system/neozygisk` from application `stat` calls, and consumes zygote fork/exec events through
+> tracepoints and kprobes. It is built and tuned exclusively for the maintainer's device, relying on that kernel's
+> private structures, symbol CRCs and ABI. This branch is therefore no longer suitable as a general-purpose solution.
+
 ## Highlights
 
 - Zygisk API compatibility with Magisk's implementation.

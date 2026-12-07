@@ -525,10 +525,6 @@ svg {
   word-break: break-word;
 }
 
-.kernel-detail + .info-text {
-  margin-top: 8px;
-}
-
 .card.compact {
   padding-top: 4px;
   padding-bottom: 4px;

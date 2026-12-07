@@ -70,7 +70,9 @@ const I18N = {
     not_loaded: "Not loaded",
     disabled: "Disabled",
     waiting: "Waiting",
-    kernel_modules_hint: "Optional arm64 modules. Missing modules keep the userspace polling fallback.",
+    kernel_state_tracking: "Tracking",
+    kernel_state_hiding: "Hiding",
+    kernel_state_intercepting: "Intercepting",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk reads the root manager's per-app unmount policy. Set App Profile or Configure DenyList on the apps that must not see root or module mounts.",
   },
@@ -121,7 +123,9 @@ const I18N = {
     not_loaded: "未載入",
     disabled: "已停用",
     waiting: "等待中",
-    kernel_modules_hint: "選用的 arm64 核心模組；未載入時仍保留使用者態輪詢恢復。",
+    kernel_state_tracking: "追蹤中",
+    kernel_state_hiding: "隱藏中",
+    kernel_state_intercepting: "攔截中",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 讀取 Root 管理器的按應用卸載策略。請在 App Profile 或 DenyList 設定不應看到 Root/模組掛載的應用。",
   },
@@ -172,7 +176,9 @@ const I18N = {
     not_loaded: "未加载",
     disabled: "已停用",
     waiting: "等待中",
-    kernel_modules_hint: "可选的 arm64 内核模块；未加载时仍保留用户态轮询恢复。",
+    kernel_state_tracking: "追踪中",
+    kernel_state_hiding: "隐藏中",
+    kernel_state_intercepting: "拦截中",
     denylist: "DenyList / App Profile",
     denylist_hint: "NeoZygisk 读取 Root 管理器的按应用卸载策略。请在 App Profile 或 DenyList 中配置不应看到 Root/模块挂载的应用。",
   },
@@ -578,7 +584,7 @@ function renderModules(modules) {
   `).join("");
 }
 
-function setKernelModuleState(id, loaded, enabled, waiting, error = false) {
+function setKernelModuleState(id, loaded, enabled, waiting, error = false, activeText = "loaded") {
   const element = $(id);
   element.className = "value";
   if (!loaded) {
@@ -596,11 +602,11 @@ function setKernelModuleState(id, loaded, enabled, waiting, error = false) {
     return;
   }
   if (String(enabled) === "0") {
-    element.textContent = `${t("loaded")} · ${t("disabled")}`;
+    element.textContent = t("disabled");
     element.classList.add("value-warn");
     return;
   }
-  element.textContent = t("loaded");
+  element.textContent = t(activeText);
   element.classList.add("value-good");
 }
 
@@ -616,12 +622,21 @@ function renderKernelModules(kernel) {
     ? "0"
     : (mntGuard ? mntGuard.enabled : "1");
 
-  setKernelModuleState("v-k-lifecycle", lifecycleLoaded, lifecycle ? lifecycle.enabled : "1", false);
+  setKernelModuleState(
+    "v-k-lifecycle",
+    lifecycleLoaded,
+    lifecycle ? lifecycle.enabled : "1",
+    false,
+    false,
+    "kernel_state_tracking",
+  );
   setKernelModuleState(
     "v-k-path-hide",
     pathHideLoaded,
     pathHide ? pathHide.enabled : "1",
     Boolean(pathHide && pathHide.state === "waiting"),
+    Boolean(pathHide && pathHide.state === "error"),
+    "kernel_state_hiding",
   );
   setKernelModuleState(
     "v-k-mnt-guard",
@@ -629,6 +644,7 @@ function renderKernelModules(kernel) {
     mntGuardEnabled,
     false,
     Boolean(mntGuard && mntGuard.state === "error"),
+    "kernel_state_intercepting",
   );
 
   const detail = [];

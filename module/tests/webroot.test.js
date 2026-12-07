@@ -197,6 +197,7 @@ test("kernel module status is parsed", () => {
       "normalize_failures=0",
       "residual_mounts=0",
       "loaded:",
+      "neozygisk_kernel",
       "neozygisk_lifecycle",
       "neozygisk_path_hide",
     ].join("\n"),
@@ -209,6 +210,7 @@ test("kernel module status is parsed", () => {
   assert.equal(parsed.mnt_guard.state, "loaded");
   assert.equal(parsed.mnt_guard.patched, "1");
   assert.equal(parsed.mnt_guard.mounts_privatized, "120");
+  assert.equal(parsed.loaded.has("neozygisk_kernel"), true);
   assert.equal(parsed.loaded.has("neozygisk_lifecycle"), true);
   assert.equal(parsed.loaded.has("neozygisk_path_hide"), true);
 });

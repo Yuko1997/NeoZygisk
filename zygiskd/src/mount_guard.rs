@@ -87,6 +87,8 @@ pub struct GuardStatus {
     pub enabled: bool,
     pub patched: bool,
     pub normalize: bool,
+    pub unmount_available: bool,
+    pub require_private_root: bool,
     pub abi: Option<u32>,
     pub takeover: bool,
 }
@@ -140,14 +142,23 @@ pub fn evaluate(policy: CleanupPolicy) -> Decision {
 
 pub fn decide(status: Option<GuardStatus>, policy: CleanupPolicy) -> Decision {
     let active = status.as_ref().is_some_and(GuardStatus::active);
-    let normalize = status.as_ref().is_some_and(|value| value.normalize);
-    let kernel_takeover = status.as_ref().is_some_and(|value| value.takeover) && normalize;
+    let kernel_takeover = status.as_ref().is_some_and(|value| {
+        value.normalize && value.unmount_available && !value.require_private_root
+    });
     let takeover = match policy {
         CleanupPolicy::Userspace => false,
-        // normalize=0 is the P0 diagnostic mode: the trampoline only forwards the original
-        // call, so userspace cleanup must stay in place even when forced to "kernel".
-        CleanupPolicy::Kernel => active && normalize,
-        CleanupPolicy::Auto => active && kernel_takeover,
+        // Explicitly forcing kernel must still respect the kernel's own takeover
+        // safety gates and its explicit capability announcement. A normalization-only
+        // or strict-root guard cannot remove module mounts, so userspace cleanup
+        // remains the only correct fallback.
+        CleanupPolicy::Kernel => active && kernel_takeover,
+        CleanupPolicy::Auto => {
+            active
+                && kernel_takeover
+                && status
+                    .as_ref()
+                    .is_some_and(|value| value.takeover)
+        }
     };
     Decision {
         policy,
@@ -173,6 +184,8 @@ pub fn parse_status(text: &str) -> GuardStatus {
             "enabled" => status.enabled = value == "1",
             "patched" => status.patched = value == "1",
             "normalize" => status.normalize = value == "1",
+            "unmount_available" => status.unmount_available = value == "1",
+            "require_private_root" => status.require_private_root = value == "1",
             "abi" => status.abi = value.parse().ok(),
             // A future guard that removes module mounts can advertise it with any of
             // these names. Auto mode will only stop userspace cleanup when one is set.
@@ -216,6 +229,8 @@ mod tests {
             enabled: true,
             patched: true,
             normalize: true,
+            unmount_available: true,
+            require_private_root: false,
             abi: Some(1),
             takeover,
         }
@@ -248,7 +263,20 @@ mod tests {
     #[test]
     fn explicit_policies_override_the_status() {
         assert!(!decide(Some(loaded(true)), CleanupPolicy::Userspace).takeover);
-        assert!(decide(Some(loaded(false)), CleanupPolicy::Kernel).takeover);
+        assert!(decide(Some(loaded(true)), CleanupPolicy::Kernel).takeover);
+    }
+
+    #[test]
+    fn kernel_policy_respects_the_kernel_takeover_gates() {
+        let mut unavailable = loaded(false);
+        unavailable.unmount_available = false;
+        unavailable.takeover = true;
+        assert!(!decide(Some(unavailable), CleanupPolicy::Kernel).takeover);
+
+        let mut strict_root = loaded(false);
+        strict_root.require_private_root = true;
+        strict_root.takeover = true;
+        assert!(!decide(Some(strict_root), CleanupPolicy::Kernel).takeover);
     }
 
     #[test]

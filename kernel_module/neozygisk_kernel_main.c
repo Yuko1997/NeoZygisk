@@ -6,7 +6,7 @@
  *
  *   lifecycle=1  fork/exec/exit event source for the monitor
  *   path_hide=1  stat-based hiding of the NeoZygisk data directory
- *   mnt_guard=0  reserved for the copy_mnt_ns mount filter (not in this build)
+ *   mnt_guard=1  copy_mnt_ns mount-namespace normalization and filtering
  *
  * A feature that fails to initialize is disabled independently.  It must not
  * prevent the other features or the user-space monitor from starting.
@@ -65,13 +65,23 @@ static int __init nz_kernel_init(void) {
                "(lifecycle=%u path_hide=%u mnt_guard=%u)\n",
                nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
                nz_mnt_guard_enabled ? 1 : 0);
-        return -EINVAL;
+        goto err_rollback;
     }
 
     pr_info("neozygisk_kernel: loaded lifecycle=%u path_hide=%u mnt_guard=%u\n",
             nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
             nz_mnt_guard_enabled ? 1 : 0);
     return 0;
+
+err_rollback:
+    nz_mnt_guard_exit();
+    if (nz_path_hide_active) nz_path_hide_exit();
+    if (nz_lifecycle_active) nz_lifecycle_exit();
+
+    nz_mnt_guard_active = false;
+    nz_path_hide_active = false;
+    nz_lifecycle_active = false;
+    return -EINVAL;
 }
 
 static void __exit nz_kernel_exit(void) {

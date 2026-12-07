@@ -18,6 +18,7 @@
 #include <linux/atomic.h>
 #include <linux/binfmts.h>
 #include <linux/cred.h>
+#include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/init.h>
@@ -244,10 +245,27 @@ static void nz_on_free(void *data, struct task_struct *task) {
     atomic64_inc(&nz_exit_events);
 }
 
+static void nz_on_fork_probe(void *data, struct task_struct *parent,
+                            struct task_struct *child) {
+    nz_on_fork(data, parent, child);
+}
+
+static void nz_on_exec_probe(void *data, struct task_struct *task,
+                             pid_t old_pid, struct linux_binprm *bprm) {
+    nz_on_exec(data, task, old_pid, bprm);
+}
+
+static void nz_on_free_probe(void *data, struct task_struct *task) {
+    nz_on_free(data, task);
+}
+
+static void nz_tp_find(struct tracepoint *tp, void *priv);
+
 struct nz_tp_lookup {
     const char *name;
     struct tracepoint *tp;
 };
+
 
 static void nz_tp_find(struct tracepoint *tp, void *priv) {
     struct nz_tp_lookup *lookup = priv;
@@ -279,9 +297,17 @@ static int nz_register(struct tracepoint **slot, const char *name, void *probe) 
 }
 
 static void nz_unregister(struct tracepoint **slot, void *probe) {
+    int ret;
+
     if (!*slot) return;
 
-    tracepoint_probe_unregister(*slot, probe, NULL);
+    ret = tracepoint_probe_unregister(*slot, probe, NULL);
+    if (ret) {
+        pr_emerg("neozygisk_lifecycle: tracepoint unregister failed: %d; "
+                 "refusing to unload, reboot required\n", ret);
+        while (1) msleep(1000);
+    }
+
     *slot = NULL;
 }
 
@@ -417,16 +443,19 @@ static const struct proc_ops nz_event_ops = {
 };
 
 static int nz_status_show(struct seq_file *m, void *v) {
-    struct nz_tracked_zygote tracked[NZ_LIFE_MAX_TRACKED];
-    unsigned int tracked_count = 0;
+    struct nz_tracked_zygote tracked[8];
+    unsigned int tracked_total = 0;
+    unsigned int tracked_count;
     unsigned long flags;
     unsigned int i;
 
     (void) v;
 
     spin_lock_irqsave(&nz_tracked_lock, flags);
-    for (i = 0; i < NZ_LIFE_MAX_TRACKED; i++) {
+    for (i = 0, tracked_count = 0; i < NZ_LIFE_MAX_TRACKED; i++) {
+        tracked_total++;
         if (!nz_tracked[i].pid) continue;
+        if (tracked_count == ARRAY_SIZE(tracked)) continue;
         tracked[tracked_count++] = nz_tracked[i];
     }
     spin_unlock_irqrestore(&nz_tracked_lock, flags);
@@ -440,8 +469,10 @@ static int nz_status_show(struct seq_file *m, void *v) {
     seq_printf(m, "dropped=%llu\n", atomic64_read(&nz_dropped));
     seq_printf(m, "track_dropped=%llu\n", atomic64_read(&nz_track_dropped));
     seq_printf(m, "pending=%u\n", READ_ONCE(nz_count));
-    seq_printf(m, "tracked=%u\n", tracked_count);
+    seq_printf(m, "tracked=%u\n", tracked_total);
     for (i = 0; i < tracked_count; i++) seq_printf(m, "tracked_pid=%d\n", tracked[i].pid);
+    if (tracked_total > tracked_count)
+        seq_printf(m, "tracked_truncated=1\n");
     seq_printf(m, "abi=1\n");
     return 0;
 }
@@ -488,19 +519,19 @@ int nz_lifecycle_init(void) {
         return -ENOMEM;
     }
 
-    ret = nz_register(&nz_fork_tp, "sched_process_fork", (void *) nz_on_fork);
+    ret = nz_register(&nz_fork_tp, "sched_process_fork", nz_on_fork_probe);
     if (ret) {
         pr_err("neozygisk_lifecycle: fork tracepoint failed: %d\n", ret);
         goto err_proc;
     }
 
-    ret = nz_register(&nz_exec_tp, "sched_process_exec", (void *) nz_on_exec);
+    ret = nz_register(&nz_exec_tp, "sched_process_exec", nz_on_exec_probe);
     if (ret) {
         pr_err("neozygisk_lifecycle: exec tracepoint failed: %d\n", ret);
         goto err_fork;
     }
 
-    ret = nz_register(&nz_free_tp, "sched_process_free", (void *) nz_on_free);
+    ret = nz_register(&nz_free_tp, "sched_process_free", nz_on_free_probe);
     if (ret) pr_warn("neozygisk_lifecycle: free tracepoint unavailable: %d\n", ret);
 
     nz_lifecycle_active = true;
@@ -508,7 +539,7 @@ int nz_lifecycle_init(void) {
     return 0;
 
 err_fork:
-    nz_unregister(&nz_fork_tp, (void *) nz_on_fork);
+    nz_unregister(&nz_fork_tp, nz_on_fork_probe);
     tracepoint_synchronize_unregister();
 err_proc:
     proc_remove(nz_status_proc);
@@ -521,9 +552,9 @@ err_proc:
 void nz_lifecycle_exit(void) {
     if (!nz_lifecycle_active) return;
 
-    nz_unregister(&nz_free_tp, (void *) nz_on_free);
-    nz_unregister(&nz_exec_tp, (void *) nz_on_exec);
-    nz_unregister(&nz_fork_tp, (void *) nz_on_fork);
+    nz_unregister(&nz_free_tp, nz_on_free_probe);
+    nz_unregister(&nz_exec_tp, nz_on_exec_probe);
+    nz_unregister(&nz_fork_tp, nz_on_fork_probe);
     tracepoint_synchronize_unregister();
     proc_remove(nz_status_proc);
     proc_remove(nz_event_proc);

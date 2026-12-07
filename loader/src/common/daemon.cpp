@@ -139,6 +139,10 @@ bool PingHeartbeat() {
 }
 
 void LoadCapabilities() {
+    // Start from an unproven state. A failed negotiation must never preserve an
+    // earlier kernel-guard bit: the module may have been unloaded between calls.
+    daemon_capabilities.store(0, std::memory_order_relaxed);
+
     // Capability negotiation is optional during injection, including under backlog pressure.
     UniqueFd fd = connect_daemon(1, SOCK_NONBLOCK);
     if (fd < 0 || fcntl(fd, F_SETFL, 0) < 0) return;
@@ -191,10 +195,12 @@ bool CacheMountNamespace(pid_t pid) {
 }
 
 bool KernelMountGuardActive() {
+    LoadCapabilities();
     return (daemon_capabilities.load(std::memory_order_relaxed) & kCapabilityKernelMntGuard) != 0;
 }
 
 bool KernelMountGuardTakeover() {
+    LoadCapabilities();
     return (daemon_capabilities.load(std::memory_order_relaxed) &
             kCapabilityKernelMntGuardTakeover) != 0;
 }

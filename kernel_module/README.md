@@ -113,9 +113,9 @@ rmmod neozygisk_mnt_audit
 `uid >= 10000` 的调用者把成功的 `stat` / `lstat` / `statx` / `fstatat` 返回值
 改写成 `-ENOENT`。`uid 0` 和 `uid 1000` 保持可见。
 
-因为部分 Android GKI 构建会把 `vfs_getattr()` 内联进 `vfs_statx()`，模块同时注册
-`__arm64_sys_newfstatat` 和 `__arm64_sys_statx` 的字符串回退探针。回退探针不可用时
-只打印 warning，不影响模块加载。
+不在 kprobe 上下文读取用户路径字符串：该路径需要一个不会缺页睡眠的 nofault
+用户拷贝 API，而目标 stock 内核未导出可用符号。因此当前实现只保留按 inode 匹配的
+`vfs_getattr` 主探针，避免引入原子上下文违规、私有 ABI 依赖和新的 CFI 风险。
 
 默认 `path_hide=0`，避免误加载就改变设备行为：
 
@@ -153,7 +153,6 @@ enabled=0|1
 path=<target>
 resolved=0|1
 hidden=<vfs_getattr 覆盖次数>
-fallback_hidden=<syscall 回退覆盖次数>
 allowed=<uid 0/1000 放行次数>
 errors=<原调用失败次数>
 refresh_failures=<解析失败次数>

@@ -42,6 +42,18 @@ kernel_setting() {
   echo "$value"
 }
 
+kernel_text_setting() {
+  key=$1
+  fallback=$2
+  value=
+  if [ -f "$MODDIR/kernel-modules.conf" ]; then
+    value=$(sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*\([A-Za-z0-9_-]\{1,16\}\).*/\1/p" \
+      "$MODDIR/kernel-modules.conf" | tail -n 1)
+  fi
+  [ -n "$value" ] || value=$fallback
+  echo "$value"
+}
+
 load_kernel_module() {
   name=$1
   path=$2
@@ -50,20 +62,37 @@ load_kernel_module() {
     log -p w -t NeoZygisk "kernel module $name is not packaged"
     return 0
   fi
-  if insmod "$path" "$@" 2>/dev/null; then
+  if error=$(insmod "$path" "$@" 2>&1); then
     log -p i -t NeoZygisk "loaded kernel module $name"
   else
-    log -p w -t NeoZygisk "could not load kernel module $name"
+    log -p w -t NeoZygisk "could not load kernel module $name: $error"
   fi
 }
 
 lifecycle=$(kernel_setting lifecycle 1)
 path_hide=$(kernel_setting path_hide 1)
-mnt_guard=$(kernel_setting mnt_guard 0)
+mnt_guard=$(kernel_setting mnt_guard 1)
+root_manager=$(kernel_text_setting root_manager auto)
+
+case "$root_manager" in
+  ksu|KSU)
+    root_manager=KSU
+    ;;
+  magisk|Magisk)
+    root_manager=magisk
+    ;;
+  apatch|APatch)
+    root_manager=APatch
+    ;;
+  *)
+    root_manager=
+    ;;
+esac
 
 if [ "$lifecycle" = "1" ] || [ "$path_hide" = "1" ] || [ "$mnt_guard" = "1" ]; then
   load_kernel_module neozygisk_kernel "$MODDIR/kernel/neozygisk_kernel.ko" \
-    lifecycle="$lifecycle" path_hide="$path_hide" mnt_guard="$mnt_guard"
+    lifecycle="$lifecycle" path_hide="$path_hide" mnt_guard="$mnt_guard" \
+    root_manager="$root_manager"
 else
   log -p i -t NeoZygisk "all kernel features are disabled"
 fi

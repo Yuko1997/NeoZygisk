@@ -70,10 +70,7 @@ static unsigned int nz_resolve_retries;
 
 static struct proc_dir_entry *nz_proc;
 static bool nz_path_hide_active;
-static bool nz_newfstatat_registered;
-static bool nz_statx_registered;
 static atomic64_t nz_hidden = ATOMIC64_INIT(0);
-static atomic64_t nz_fallback_hidden = ATOMIC64_INIT(0);
 static atomic64_t nz_allowed = ATOMIC64_INIT(0);
 static atomic64_t nz_errors = ATOMIC64_INIT(0);
 static atomic64_t nz_refresh_failures = ATOMIC64_INIT(0);
@@ -81,7 +78,6 @@ static atomic_t nz_last_errno = ATOMIC_INIT(0);
 
 struct nz_hide_instance {
     bool hide;
-    bool fallback;
 };
 
 static bool nz_uid_hidden(uid_t uid) { return uid >= NZ_HIDE_MIN_UID; }
@@ -160,7 +156,6 @@ static int nz_stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     uid_t uid;
 
     instance->hide = false;
-    instance->fallback = false;
 
     if (!READ_ONCE(nz_path_hide_enabled)) return 1;
     if (!path || !path->dentry) return 1;
@@ -194,22 +189,13 @@ static int nz_stat_return(struct kretprobe_instance *ri, struct pt_regs *regs) {
 
     ret = (long) regs_return_value(regs);
     if (ret) {
-        /*
-         * The syscall fallback also runs when the inode probe already turned
-         * the same call into -ENOENT; do not report that as an original error.
-         */
-        if (!(instance->fallback && ret == -ENOENT)) {
-            atomic64_inc(&nz_errors);
-            atomic_set(&nz_last_errno, ret < 0 ? (int) -ret : (int) ret);
-        }
+        atomic64_inc(&nz_errors);
+        atomic_set(&nz_last_errno, ret < 0 ? (int) -ret : (int) ret);
         return 0;
     }
 
     regs_set_return_value(regs, (unsigned long) -ENOENT);
-    if (instance->fallback)
-        atomic64_inc(&nz_fallback_hidden);
-    else
-        atomic64_inc(&nz_hidden);
+    atomic64_inc(&nz_hidden);
     return 0;
 }
 
@@ -222,63 +208,12 @@ static struct kretprobe nz_stat_probe = {
 };
 
 /*
- * ThinLTO can inline vfs_getattr() into vfs_statx() on some Android GKI
- * builds, leaving the exported symbol alive but never called. These syscall
- * entry probes are the fallback for that case. They compare the user path
- * string, which is safe here because the probe only runs when the caller
- * already passed a valid pathname.
+ * The syscall-level path fallback is intentionally absent. Reading a user
+ * pathname from a kretprobe entry handler requires a nofault user-copy API,
+ * and the target stock kernel does not export one. vfs_getattr() remains the
+ * authoritative inode-based hook; a future kernel with a stable exported
+ * nofault API can reintroduce the fallback there.
  */
-static bool nz_user_path_matches(const char __user *filename) {
-    char buf[NZ_HIDE_PATH_LEN];
-    long len;
-    size_t target_len;
-
-    if (!filename) return false;
-
-    len = strncpy_from_user(buf, filename, sizeof(buf));
-    if (len <= 0 || len >= (long) sizeof(buf)) return false;
-
-    buf[len] = '\0';
-    target_len = strlen(nz_target_path);
-    if (target_len == 0 || strncmp(buf, nz_target_path, target_len)) return false;
-
-    return buf[target_len] == '\0' || (buf[target_len] == '/' && buf[target_len + 1] == '\0');
-}
-
-static int nz_sys_stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct nz_hide_instance *instance = (struct nz_hide_instance *) ri->data;
-    struct pt_regs *user_regs = (struct pt_regs *) regs->regs[0];
-    uid_t uid;
-
-    instance->hide = false;
-    instance->fallback = true;
-
-    if (!READ_ONCE(nz_path_hide_enabled)) return 1;
-    if (!user_regs) return 1;
-
-    uid = from_kuid_munged(&init_user_ns, current_fsuid());
-    if (!nz_uid_hidden(uid)) return 1;
-
-    if (nz_user_path_matches((const char __user *) user_regs->regs[1])) instance->hide = true;
-
-    return instance->hide ? 0 : 1;
-}
-
-static struct kretprobe nz_newfstatat_probe = {
-    .entry_handler = nz_sys_stat_entry,
-    .handler = nz_stat_return,
-    .data_size = sizeof(struct nz_hide_instance),
-    .maxactive = NZ_HIDE_MAXACTIVE,
-    .kp.symbol_name = "__arm64_sys_newfstatat",
-};
-
-static struct kretprobe nz_statx_probe = {
-    .entry_handler = nz_sys_stat_entry,
-    .handler = nz_stat_return,
-    .data_size = sizeof(struct nz_hide_instance),
-    .maxactive = NZ_HIDE_MAXACTIVE,
-    .kp.symbol_name = "__arm64_sys_statx",
-};
 
 static int nz_proc_show(struct seq_file *m, void *v) {
     struct path *target;
@@ -294,7 +229,6 @@ static int nz_proc_show(struct seq_file *m, void *v) {
     seq_printf(m, "path=%s\n", nz_target_path);
     seq_printf(m, "resolved=%u\n", resolved ? 1 : 0);
     seq_printf(m, "hidden=%llu\n", atomic64_read(&nz_hidden));
-    seq_printf(m, "fallback_hidden=%llu\n", atomic64_read(&nz_fallback_hidden));
     seq_printf(m, "allowed=%llu\n", atomic64_read(&nz_allowed));
     seq_printf(m, "errors=%llu\n", atomic64_read(&nz_errors));
     seq_printf(m, "refresh_failures=%llu\n", atomic64_read(&nz_refresh_failures));
@@ -380,20 +314,6 @@ int nz_path_hide_init(void) {
         return ret;
     }
 
-    ret = register_kretprobe(&nz_newfstatat_probe);
-    if (ret) {
-        pr_warn("neozygisk_path_hide: newfstatat fallback unavailable: %d\n", ret);
-    } else {
-        nz_newfstatat_registered = true;
-    }
-
-    ret = register_kretprobe(&nz_statx_probe);
-    if (ret) {
-        pr_warn("neozygisk_path_hide: statx fallback unavailable: %d\n", ret);
-    } else {
-        nz_statx_registered = true;
-    }
-
     ret = nz_resolve_target();
     if (ret) {
         pr_warn("neozygisk_path_hide: %s is not available yet: %d\n", nz_target_path, ret);
@@ -412,8 +332,6 @@ void nz_path_hide_exit(void) {
     if (!nz_path_hide_active) return;
 
     cancel_delayed_work_sync(&nz_resolve_work);
-    if (nz_statx_registered) unregister_kretprobe(&nz_statx_probe);
-    if (nz_newfstatat_registered) unregister_kretprobe(&nz_newfstatat_probe);
     unregister_kretprobe(&nz_stat_probe);
     proc_remove(nz_proc);
 

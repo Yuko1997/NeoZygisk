@@ -433,7 +433,7 @@ function unifiedStatusCommand() {
     '      cat /proc/neozygisk_mnt_guard/status 2>/dev/null',
     "    fi",
     '    echo "loaded:"',
-    "    grep -E '^neozygisk_(lifecycle|path_hide) ' /proc/modules 2>/dev/null | awk '{print $1}'",
+    "    grep -E '^neozygisk_(lifecycle|path_hide|kernel) ' /proc/modules 2>/dev/null | awk '{print $1}'",
     "  } | base64",
     "}",
     "dump_all",
@@ -609,13 +609,9 @@ function renderKernelModules(kernel) {
   const pathHide = kernel && kernel.path_hide ? kernel.path_hide : null;
   const mntGuard = kernel && kernel.mnt_guard ? kernel.mnt_guard : null;
   const loaded = kernel && kernel.loaded ? kernel.loaded : new Set();
-  const lifecycleLoaded =
-    Boolean(lifecycle && lifecycle.state === "loaded") || loaded.has("neozygisk_lifecycle");
-  const pathHideLoaded =
-    Boolean(pathHide && pathHide.state) || loaded.has("neozygisk_path_hide");
-  const mntGuardLoaded =
-    Boolean(mntGuard && mntGuard.state) ||
-    loaded.has("neozygisk_mnt_guard");
+  const lifecycleLoaded = Boolean(lifecycle && lifecycle.state === "loaded");
+  const pathHideLoaded = Boolean(pathHide && pathHide.state);
+  const mntGuardLoaded = Boolean(mntGuard && mntGuard.state);
   const mntGuardEnabled = mntGuard && mntGuard.state === "disabled"
     ? "0"
     : (mntGuard ? mntGuard.enabled : "1");

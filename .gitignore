@@ -48,6 +48,10 @@ target/
 /*.zip
 /*.aar
 
+# Locally built kernel artifacts
+*.ko
+kernel_module/prebuilt/arm64/build-manifest.json
+
 # OS metadata
 .DS_Store
 desktop.ini

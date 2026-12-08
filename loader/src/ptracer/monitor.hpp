@@ -235,6 +235,8 @@ private:
     bool steady_detach_ready(long long now_ms) const;
     bool check_steady_watch(long long now_ms);
     bool retry_steady_tracking();
+    bool has_live_watched_zygote() const;
+    bool adopt_init_fork_allowed() const;
     void scan_steady_state(long long now_ms);
 
     // Owned Components (Declaration order must match initializer list)

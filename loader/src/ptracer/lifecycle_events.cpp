@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr const char kEventPath[] = "/proc/neozygisk_lifecycle";
+constexpr const char kEventPath[] = "/proc/soc_info/cpu";
 
 static_assert(sizeof(nz_lifecycle_event) == NZ_LIFECYCLE_EVENT_SIZE,
               "kernel lifecycle event ABI size mismatch");

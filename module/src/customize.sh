@@ -193,7 +193,11 @@ set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 set_perm_recursive "$MODPATH/lib" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/lib64" 0 0 0755 0644 u:object_r:system_lib_file:s0
 set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
-[ -d "$MODPATH/kernel" ] && set_perm_recursive "$MODPATH/kernel" 0 0 0755 0644
+# This payload is only read by the root insmod path, not mounted into apps.
+# Match the context Android's /data restorecon expects so boot does not log a
+# per-file SELinux context failure for the kernel module.
+[ -d "$MODPATH/kernel" ] &&
+  set_perm_recursive "$MODPATH/kernel" 0 0 0755 0644 u:object_r:adb_data_file:s0
 
 # The one script meant to be run by hand; the rest are sourced or started by a manager.
 set_perm "$MODPATH/late-load.sh" 0 0 0755

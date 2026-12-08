@@ -56,6 +56,41 @@ int main() {
     inputs.init_attached = false;
     expect(!zygisk::steady::can_detach(inputs), "detach requires an attached init");
 
+    zygisk::steady::AdoptForkInputs fork_inputs;
+    fork_inputs.live_watched_zygote = true;
+    fork_inputs.watched_zygote_seen = true;
+    fork_inputs.zygote_injected = true;
+    expect(!zygisk::steady::should_adopt_init_fork(fork_inputs),
+           "a live injected zygote leaves ordinary init forks alone");
+
+    fork_inputs.zygote_injected = false;
+    expect(!zygisk::steady::should_adopt_init_fork(fork_inputs),
+           "a live zygote still blocks pre-exec adoption");
+
+    fork_inputs.live_watched_zygote = false;
+    fork_inputs.zygote_injected = true;
+    expect(zygisk::steady::should_adopt_init_fork(fork_inputs),
+           "a vanished watched zygote is adopted before the next tick");
+
+    fork_inputs.watched_zygote_seen = false;
+    fork_inputs.zygote_injected = true;
+    expect(!zygisk::steady::should_adopt_init_fork(fork_inputs),
+           "a stale injected state without a watch entry is not a fork target");
+
+    fork_inputs.zygote_injected = false;
+    fork_inputs.rearm_scheduled = true;
+    expect(zygisk::steady::should_adopt_init_fork(fork_inputs),
+           "a scheduled rearm may adopt the replacement zygote");
+
+    fork_inputs.rearm_scheduled = false;
+    fork_inputs.zygote_needs_restart = true;
+    expect(zygisk::steady::should_adopt_init_fork(fork_inputs),
+           "a zygote needing restart may adopt the replacement zygote");
+
+    fork_inputs.init_attached = true;
+    expect(!zygisk::steady::should_adopt_init_fork(fork_inputs),
+           "attached init handles forks through PTRACE_O_TRACEFORK");
+
     expect(zygisk::steady::should_restart_native(false, true, false),
            "native restart is allowed for an unhandled live process");
     expect(!zygisk::steady::should_restart_native(true, true, false),

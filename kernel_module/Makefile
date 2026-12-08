@@ -1,7 +1,8 @@
-obj-m := neozygisk_kernel.o neozygisk_mnt_audit.o
+obj-m := neozygisk_kernel.o
 
 neozygisk_kernel-y := neozygisk_kernel_main.o neozygisk_lifecycle.o \
-                      neozygisk_path_hide.o neozygisk_mnt_guard.o
+                      neozygisk_path_hide.o neozygisk_mnt_guard.o \
+                      neozygisk_module_hide.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(CURDIR)

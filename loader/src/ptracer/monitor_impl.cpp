@@ -54,6 +54,12 @@ std::string read_small_text_file(const char *path) {
     return result;
 }
 
+bool init_child_has_non_zygote_exec_label(pid_t pid) {
+    const std::string path = "/proc/" + std::to_string(pid) + "/attr/exec";
+    const std::string label = read_small_text_file(path.c_str());
+    return !label.empty() && label.find("zygote") == std::string::npos;
+}
+
 enum class ProcessProbeResult {
     Found,
     Gone,
@@ -604,6 +610,14 @@ void AppMonitor::on_kernel_lifecycle_event(const nz_lifecycle_event &event) {
         // reaches us through PTRACE_O_TRACEFORK. Only init's own children need the early
         // seize path; adopting the stub's child here would race that attachment.
         if (event.pid <= 1 || event.ppid != 1 || init_attached_) return;
+        // init forks every runtime service, not just zygotes. Seizing an unrelated
+        // service (for example ColorOS' root wifisar helper) races its startup and can
+        // make init miss its exit status. Only use the early-seize path while a watched
+        // zygote is gone or a zygote rearm is already in flight.
+        if (!adopt_init_fork_allowed()) {
+            LOGV("kernel lifecycle: ignoring init fork %d outside zygote recovery", event.pid);
+            return;
+        }
         switch (ptrace_handler_.adopt_forked_child(event.pid)) {
         case SigChldHandler::AdoptResult::Adopted:
             LOGV("kernel lifecycle: adopted forked child %d (%.*s) before exec", event.pid,
@@ -784,6 +798,30 @@ bool AppMonitor::check_steady_watch(long long now_ms) {
         lost = true;
     }
     return lost;
+}
+
+bool AppMonitor::has_live_watched_zygote() const {
+    for (const auto &[pid, process] : steady_watch_) {
+        unsigned long long start_time = 0;
+        const auto probe = read_process_start_time(pid, &start_time);
+        if (probe == ProcessProbeResult::Found && start_time == process.start_time) return true;
+        // Keep the conservative behavior used by check_steady_watch(): an unreadable
+        // process is treated as alive until the next tick can decide.
+        if (probe == ProcessProbeResult::Error) return true;
+    }
+    return false;
+}
+
+bool AppMonitor::adopt_init_fork_allowed() const {
+    const auto zygote_state = zygote_.get_status().zygote;
+    zygisk::steady::AdoptForkInputs inputs;
+    inputs.init_attached = init_attached_;
+    inputs.live_watched_zygote = has_live_watched_zygote();
+    inputs.watched_zygote_seen = !steady_watch_.empty();
+    inputs.zygote_injected = zygote_state == ZygoteState::Injected;
+    inputs.zygote_needs_restart = zygote_state == ZygoteState::NeedsRestart;
+    inputs.rearm_scheduled = steady_rearm_at_ms_ != 0;
+    return zygisk::steady::should_adopt_init_fork(inputs);
 }
 
 bool AppMonitor::retry_steady_tracking() {
@@ -1324,6 +1362,10 @@ AppMonitor::SigChldHandler::adopt_forked_child(pid_t pid) {
         program.find("stub_zygote") == std::string::npos) {
         return AdoptResult::AlreadyGone;
     }
+    // Android init installs the service's exec label before execve(). Use it to keep
+    // ordinary init services out of the zygote recovery path. Kernels that do not expose
+    // a readable label keep the old best-effort behavior.
+    if (init_child_has_non_zygote_exec_label(pid)) return AdoptResult::AlreadyGone;
 
     if (ptrace(PTRACE_SEIZE, pid, 0, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC) == -1) {
         const int error = errno;

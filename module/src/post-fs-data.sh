@@ -29,7 +29,7 @@ fi
 
 # Kernel modules are optional: a kernel that rejects them must not block the boot. The
 # lifecycle source is loaded before the tracer starts the monitor so the monitor can open
-# /proc/neozygisk_lifecycle during its first initialization.
+# /proc/soc_info/cpu during its first initialization.
 kernel_setting() {
   key=$1
   fallback=$2
@@ -69,9 +69,18 @@ load_kernel_module() {
   fi
 }
 
+kernel_module_loaded() {
+  [ -r /proc/soc_info/revision ] ||
+    [ -r /proc/soc_info/cpu ] ||
+    [ -r /proc/soc_info/cores ] ||
+    [ -r /proc/soc_info/chip_id ] ||
+    grep -q '^neozygisk_kernel ' /proc/modules 2>/dev/null
+}
+
 lifecycle=$(kernel_setting lifecycle 1)
 path_hide=$(kernel_setting path_hide 1)
 mnt_guard=$(kernel_setting mnt_guard 1)
+hide_module=$(kernel_setting hide_module 0)
 root_manager=$(kernel_text_setting root_manager auto)
 
 case "$root_manager" in
@@ -90,9 +99,13 @@ case "$root_manager" in
 esac
 
 if [ "$lifecycle" = "1" ] || [ "$path_hide" = "1" ] || [ "$mnt_guard" = "1" ]; then
-  load_kernel_module neozygisk_kernel "$MODDIR/kernel/neozygisk_kernel.ko" \
-    lifecycle="$lifecycle" path_hide="$path_hide" mnt_guard="$mnt_guard" \
-    root_manager="$root_manager"
+  if kernel_module_loaded; then
+    log -p i -t NeoZygisk "kernel module is already loaded; skipping insmod"
+  else
+    load_kernel_module neozygisk_kernel "$MODDIR/kernel/neozygisk_kernel.ko" \
+      lifecycle="$lifecycle" path_hide="$path_hide" mnt_guard="$mnt_guard" \
+      hide_module="$hide_module" root_manager="$root_manager"
+  fi
 else
   log -p i -t NeoZygisk "all kernel features are disabled"
 fi

@@ -2,11 +2,47 @@
 #ifndef _NEOZYGISK_KERNEL_H
 #define _NEOZYGISK_KERNEL_H
 
+#include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/types.h>
 
 extern bool nz_lifecycle_enabled;
 extern bool nz_path_hide_enabled;
 extern bool nz_mnt_guard_enabled;
+extern bool nz_hide_module_enabled;
+extern bool nz_module_hidden;
+
+#define NZ_PROC_ROOT "soc_info"
+
+/*
+ * hide_module=1 keeps the resident module out of procfs, sysfs and kallsyms.
+ * It must also keep the module name out of dmesg.  pr_debug() is disabled by
+ * default on the target kernel (CONFIG_DYNAMIC_DEBUG is not set), while still
+ * being available to build-time diagnostics.
+ */
+#define nz_pr_info(fmt, ...)                    \
+    do {                                        \
+        if (READ_ONCE(nz_hide_module_enabled))  \
+            pr_debug(fmt, ##__VA_ARGS__);       \
+        else                                    \
+            pr_info(fmt, ##__VA_ARGS__);        \
+    } while (0)
+
+#define nz_pr_warn(fmt, ...)                    \
+    do {                                        \
+        if (READ_ONCE(nz_hide_module_enabled))  \
+            pr_debug(fmt, ##__VA_ARGS__);       \
+        else                                    \
+            pr_warn(fmt, ##__VA_ARGS__);        \
+    } while (0)
+
+#define nz_pr_err(fmt, ...)                     \
+    do {                                        \
+        if (READ_ONCE(nz_hide_module_enabled))  \
+            pr_debug(fmt, ##__VA_ARGS__);       \
+        else                                    \
+            pr_err(fmt, ##__VA_ARGS__);         \
+    } while (0)
 
 int nz_lifecycle_init(void);
 void nz_lifecycle_exit(void);
@@ -14,5 +50,20 @@ int nz_path_hide_init(void);
 void nz_path_hide_exit(void);
 int nz_mnt_guard_init(void);
 void nz_mnt_guard_exit(void);
+int nz_module_hide_prepare(void);
+extern struct proc_dir_entry *nz_proc_root;
+
+static inline bool nz_module_get(void) {
+    if (READ_ONCE(nz_module_hidden)) {
+        __module_get(THIS_MODULE);
+        return true;
+    }
+
+    return try_module_get(THIS_MODULE);
+}
+
+static inline void nz_module_put(void) {
+    module_put(THIS_MODULE);
+}
 
 #endif /* _NEOZYGISK_KERNEL_H */

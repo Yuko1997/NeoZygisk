@@ -1,0 +1,19 @@
+NeoZygisk kernel mount audit module NOTICE
+==========================================
+
+Copyright (C) 2026 NeoZygisk contributors
+
+The kernel module sources in this directory (neozygisk_mnt_audit.c and the
+Kbuild Makefile) are licensed under GPL-2.0-only.  The source file carries
+SPDX-License-Identifier: GPL-2.0, and the module declares
+MODULE_LICENSE("GPL") so that it can use GPL-only kernel exports.
+
+A copy of the GPL-2.0 license text is available at:
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+The NeoZygisk userspace project is distributed under GPL-3.0; see the
+repository root LICENSE file.  The kernel module sources are separate
+works that interface with exported Linux kernel symbols.
+
+The audit module is a development and validation tool.  It is not packaged
+into Release builds.

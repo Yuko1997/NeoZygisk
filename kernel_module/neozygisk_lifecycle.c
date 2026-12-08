@@ -3,7 +3,7 @@
  * NeoZygisk lifecycle event source.
  *
  * Exposes sched_process_fork / sched_process_exec / sched_process_free as a
- * fixed-size event ring on /proc/neozygisk_lifecycle. The monitor opens the
+ * fixed-size event ring under the NeoZygisk proc root. The monitor opens the
  * file with O_NONBLOCK, polls it from its epoll loop, and uses the fork event
  * to seize an init child before it execs, which removes most of the
  * post-detach recovery window.
@@ -316,16 +316,16 @@ static bool nz_has_events(void) { return READ_ONCE(nz_count) != 0; }
 static int nz_event_open(struct inode *inode, struct file *file) {
     int ret;
 
-    if (!try_module_get(THIS_MODULE)) return -ENODEV;
+    if (!nz_module_get()) return -ENODEV;
     ret = nonseekable_open(inode, file);
-    if (ret) module_put(THIS_MODULE);
+    if (ret) nz_module_put();
     return ret;
 }
 
 static int nz_event_release(struct inode *inode, struct file *file) {
     (void) inode;
     (void) file;
-    module_put(THIS_MODULE);
+    nz_module_put();
     return 0;
 }
 
@@ -480,16 +480,16 @@ static int nz_status_show(struct seq_file *m, void *v) {
 static int nz_status_open(struct inode *inode, struct file *file) {
     int ret;
 
-    if (!try_module_get(THIS_MODULE)) return -ENODEV;
+    if (!nz_module_get()) return -ENODEV;
     ret = single_open(file, nz_status_show, NULL);
-    if (ret) module_put(THIS_MODULE);
+    if (ret) nz_module_put();
     return ret;
 }
 
 static int nz_status_release(struct inode *inode, struct file *file) {
     const int ret = single_release(inode, file);
 
-    module_put(THIS_MODULE);
+    nz_module_put();
     return ret;
 }
 
@@ -505,15 +505,15 @@ int nz_lifecycle_init(void) {
 
     if (nz_lifecycle_active) return 0;
 
-    nz_event_proc = proc_create("neozygisk_lifecycle", 0600, NULL, &nz_event_ops);
+    nz_event_proc = proc_create("cpu", 0600, nz_proc_root, &nz_event_ops);
     if (!nz_event_proc) {
-        pr_err("neozygisk_lifecycle: cannot create event proc entry\n");
+        nz_pr_err("neozygisk_lifecycle: cannot create event proc entry\n");
         return -ENOMEM;
     }
 
-    nz_status_proc = proc_create("neozygisk_lifecycle_status", 0400, NULL, &nz_status_ops);
+    nz_status_proc = proc_create("cores", 0400, nz_proc_root, &nz_status_ops);
     if (!nz_status_proc) {
-        pr_err("neozygisk_lifecycle: cannot create status proc entry\n");
+        nz_pr_err("neozygisk_lifecycle: cannot create status proc entry\n");
         proc_remove(nz_event_proc);
         nz_event_proc = NULL;
         return -ENOMEM;
@@ -521,21 +521,23 @@ int nz_lifecycle_init(void) {
 
     ret = nz_register(&nz_fork_tp, "sched_process_fork", nz_on_fork_probe);
     if (ret) {
-        pr_err("neozygisk_lifecycle: fork tracepoint failed: %d\n", ret);
+        nz_pr_err("neozygisk_lifecycle: fork tracepoint failed: %d\n", ret);
         goto err_proc;
     }
 
     ret = nz_register(&nz_exec_tp, "sched_process_exec", nz_on_exec_probe);
     if (ret) {
-        pr_err("neozygisk_lifecycle: exec tracepoint failed: %d\n", ret);
+        nz_pr_err("neozygisk_lifecycle: exec tracepoint failed: %d\n", ret);
         goto err_fork;
     }
 
     ret = nz_register(&nz_free_tp, "sched_process_free", nz_on_free_probe);
-    if (ret) pr_warn("neozygisk_lifecycle: free tracepoint unavailable: %d\n", ret);
+    if (ret)
+        nz_pr_warn("neozygisk_lifecycle: free tracepoint unavailable: %d\n",
+                   ret);
 
     nz_lifecycle_active = true;
-    pr_info("neozygisk_lifecycle: loaded, events=/proc/neozygisk_lifecycle\n");
+    nz_pr_info("neozygisk_lifecycle: loaded, events=/proc/soc_info/cpu\n");
     return 0;
 
 err_fork:
@@ -561,5 +563,5 @@ void nz_lifecycle_exit(void) {
     nz_status_proc = NULL;
     nz_event_proc = NULL;
     nz_lifecycle_active = false;
-    pr_info("neozygisk_lifecycle: unloaded\n");
+    nz_pr_info("neozygisk_lifecycle: unloaded\n");
 }

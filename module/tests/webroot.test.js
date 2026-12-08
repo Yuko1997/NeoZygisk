@@ -218,9 +218,9 @@ test("kernel module status is parsed", () => {
 test("kernel status command reads the optional proc entries", () => {
   const { context } = loadScript("script.js");
   const command = context.unifiedStatusCommand();
-  assert.match(command, /\/proc\/neozygisk_lifecycle_status/);
-  assert.match(command, /\/proc\/neozygisk_path_hide/);
-  assert.match(command, /\/proc\/neozygisk_mnt_guard\/status/);
+  assert.match(command, /\/proc\/soc_info\/cores/);
+  assert.match(command, /\/proc\/soc_info\/chip_id/);
+  assert.match(command, /\/proc\/soc_info\/revision/);
 });
 
 test("the UI exposes a mount guard status row", () => {

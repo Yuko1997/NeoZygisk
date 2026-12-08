@@ -2,7 +2,7 @@
 
 //! Userspace side of the kernel mount-guard handoff.
 //!
-//! The kernel module publishes `/proc/neozygisk_mnt_guard/status`. A loaded module is
+//! The kernel module publishes `/proc/soc_info/revision`. A loaded module is
 //! not by itself permission to stop unmounting module mounts in userspace: the current
 //! P1 guard only normalizes propagation, while a future guard can advertise that it also
 //! removes the module mounts. `userspace_cleanup` controls that handoff.
@@ -11,7 +11,7 @@ use log::{info, warn};
 use std::fs;
 use std::path::PathBuf;
 
-pub const STATUS_PATH: &str = "/proc/neozygisk_mnt_guard/status";
+pub const STATUS_PATH: &str = "/proc/soc_info/revision";
 pub const ENV_OVERRIDE: &str = "NZ_MNT_GUARD_USERSPACE";
 const CONFIG_NAME: &str = "kernel-modules.conf";
 

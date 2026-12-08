@@ -264,9 +264,15 @@ static void nz_audit_locks(int phase) {
         atomic64_inc(&nz_lock_namespace_sem_held);
         if (ns_self_held) {
             atomic64_inc(&nz_lock_namespace_sem_self_held);
-            WARN_ONCE(1,
-                      "neozygisk_mnt_guard: namespace_sem held by current at phase %d\n",
-                      phase);
+            if (READ_ONCE(nz_hide_module_enabled))
+                nz_pr_warn("neozygisk_mnt_guard: namespace_sem held by current "
+                           "at phase %d\n",
+                           phase);
+            else
+                WARN_ONCE(1,
+                          "neozygisk_mnt_guard: namespace_sem held by current "
+                          "at phase %d\n",
+                          phase);
         } else {
             atomic64_inc(&nz_lock_namespace_sem_other_held);
         }
@@ -466,7 +472,8 @@ static int nz_write_insns(void *dst, const u32 *insns, const u32 *rollback,
 
     ret = nz_call_stop_machine(nz_patch_cb, &info);
     if (ret)
-        pr_err("neozygisk_mnt_guard: stop_machine patch failed: %d\n", ret);
+        nz_pr_err("neozygisk_mnt_guard: stop_machine patch failed: %d\n",
+                  ret);
     return ret;
 }
 
@@ -482,8 +489,8 @@ static int nz_build_trampoline_b4(void) {
     code_addr = (unsigned long) code;
     ret = nz_call_set_memory_rw(code_addr, 1);
     if (ret) {
-        pr_err("neozygisk_mnt_guard: trampoline set_memory_rw failed: %d\n",
-               ret);
+        nz_pr_err("neozygisk_mnt_guard: trampoline set_memory_rw failed: %d\n",
+                  ret);
         goto err_free;
     }
 
@@ -526,8 +533,8 @@ static int nz_build_trampoline_b4(void) {
 
     ret = nz_call_set_memory_x(code_addr, 1);
     if (ret) {
-        pr_err("neozygisk_mnt_guard: trampoline set_memory_x failed: %d\n",
-               ret);
+        nz_pr_err("neozygisk_mnt_guard: trampoline set_memory_x failed: %d\n",
+                  ret);
         goto err_free;
     }
 
@@ -558,8 +565,8 @@ static int nz_build_trampoline_b16(void) {
     code_addr = (unsigned long) code;
     ret = nz_call_set_memory_rw(code_addr, 1);
     if (ret) {
-        pr_err("neozygisk_mnt_guard: trampoline set_memory_rw failed: %d\n",
-               ret);
+        nz_pr_err("neozygisk_mnt_guard: trampoline set_memory_rw failed: %d\n",
+                  ret);
         goto err_free;
     }
 
@@ -611,8 +618,8 @@ static int nz_build_trampoline_b16(void) {
 
     ret = nz_call_set_memory_x(code_addr, 1);
     if (ret) {
-        pr_err("neozygisk_mnt_guard: trampoline set_memory_x failed: %d\n",
-               ret);
+        nz_pr_err("neozygisk_mnt_guard: trampoline set_memory_x failed: %d\n",
+                  ret);
         goto err_free;
     }
 
@@ -643,9 +650,9 @@ static int nz_install_hook(void) {
     memcpy(nz_orig_insns, (void *) nz_copy_mnt_ns_addr,
            sizeof(nz_orig_insns));
     nz_orig_insn = nz_orig_insns[0];
-    pr_info("neozygisk_mnt_guard: copy_mnt_ns prologue=%#x %#x %#x %#x\n",
-            nz_orig_insns[0], nz_orig_insns[1], nz_orig_insns[2],
-            nz_orig_insns[3]);
+    nz_pr_info("neozygisk_mnt_guard: copy_mnt_ns prologue=%#x %#x %#x %#x\n",
+               nz_orig_insns[0], nz_orig_insns[1], nz_orig_insns[2],
+               nz_orig_insns[3]);
 
     b4_possible = nz_can_emulate_first_insn(nz_orig_insn) &&
                   nz_emit_branch(&nz_patch_insns[0], nz_copy_mnt_ns_addr,
@@ -664,7 +671,7 @@ static int nz_install_hook(void) {
     }
 
     if (!b4_possible && !b16_possible) {
-        pr_err("neozygisk_mnt_guard: no safe hook form for prologue\n");
+        nz_pr_err("neozygisk_mnt_guard: no safe hook form for prologue\n");
         return -EINVAL;
     }
 
@@ -683,20 +690,23 @@ static int nz_install_hook(void) {
                 return ret;
             }
             nz_patched = true;
-            pr_info("neozygisk_mnt_guard: patched with 4-byte B\n");
+            nz_pr_info("neozygisk_mnt_guard: patched with 4-byte B\n");
             return 0;
         }
         if (!b16_possible) {
-            pr_err("neozygisk_mnt_guard: cannot build 4-byte trampoline: %d\n",
-                   ret);
+            nz_pr_err("neozygisk_mnt_guard: cannot build 4-byte trampoline: "
+                      "%d\n",
+                      ret);
             return ret;
         }
-        pr_warn("neozygisk_mnt_guard: 4-byte trampoline failed: %d; using 16-byte hook\n",
-                ret);
+        nz_pr_warn("neozygisk_mnt_guard: 4-byte trampoline failed: %d; using "
+                   "16-byte hook\n",
+                   ret);
     }
 
     if (!b16_possible) {
-        pr_err("neozygisk_mnt_guard: first four instructions are not relocatable\n");
+        nz_pr_err("neozygisk_mnt_guard: first four instructions are not "
+                  "relocatable\n");
         return -EINVAL;
     }
 
@@ -720,7 +730,7 @@ static int nz_install_hook(void) {
     }
 
     nz_patched = true;
-    pr_info("neozygisk_mnt_guard: patched with 16-byte ldr/br\n");
+    nz_pr_info("neozygisk_mnt_guard: patched with 16-byte ldr/br\n");
     return 0;
 }
 
@@ -1258,16 +1268,16 @@ static int nz_resolve_symbols(void) {
 
     nz_unmount_available = nz_syms.umount_tree && nz_syms.namespace_unlock;
     if (!nz_unmount_available)
-        pr_warn("neozygisk_mnt_guard: umount_tree/namespace_unlock unavailable; "
-                "normalization-only mode\n");
+        nz_pr_warn("neozygisk_mnt_guard: umount_tree/namespace_unlock "
+                   "unavailable; normalization-only mode\n");
 
     if (nz_syms.sprint_symbol) {
         char name[128];
 
         nz_syms.sprint_symbol(name, nz_copy_mnt_ns_addr);
         if (!strstr(name, "copy_mnt_ns")) {
-            pr_err("neozygisk_mnt_guard: copy_mnt_ns symbol mismatch: %s\n",
-                   name);
+            nz_pr_err("neozygisk_mnt_guard: copy_mnt_ns symbol mismatch: %s\n",
+                      name);
             return -EINVAL;
         }
     }
@@ -1364,16 +1374,16 @@ static int nz_status_show(struct seq_file *m, void *v) {
 static int nz_status_open(struct inode *inode, struct file *file) {
     int ret;
 
-    if (!try_module_get(THIS_MODULE)) return -ENODEV;
+    if (!nz_module_get()) return -ENODEV;
     ret = single_open(file, nz_status_show, NULL);
-    if (ret) module_put(THIS_MODULE);
+    if (ret) nz_module_put();
     return ret;
 }
 
 static int nz_status_release(struct inode *inode, struct file *file) {
     const int ret = single_release(inode, file);
 
-    module_put(THIS_MODULE);
+    nz_module_put();
     return ret;
 }
 
@@ -1385,12 +1395,17 @@ static const struct proc_ops nz_status_ops = {
 };
 
 static int nz_create_proc(void) {
-    nz_proc_dir = proc_mkdir("neozygisk_mnt_guard", NULL);
+    nz_proc_dir = nz_proc_root;
     if (!nz_proc_dir) return -ENOMEM;
 
-    nz_proc_status = proc_create("status", 0400, nz_proc_dir, &nz_status_ops);
+    nz_proc_status = proc_create("revision", 0400, nz_proc_dir, &nz_status_ops);
     if (!nz_proc_status) {
-        proc_remove(nz_proc_dir);
+        /*
+         * nz_proc_dir is the shared /proc/soc_info root owned by the parent
+         * module. Removing it here would also delete lifecycle and path_hide
+         * entries and leave their cached proc_dir_entry pointers dangling.
+         */
+        nz_pr_err("neozygisk_mnt_guard: cannot create revision proc entry\n");
         nz_proc_dir = NULL;
         return -ENOMEM;
     }
@@ -1401,7 +1416,7 @@ int nz_mnt_guard_init(void) {
     int ret;
 
     if (!nz_mnt_guard_enabled) {
-        pr_info("neozygisk_mnt_guard: disabled\n");
+        nz_pr_info("neozygisk_mnt_guard: disabled\n");
         return 0;
     }
 
@@ -1417,24 +1432,26 @@ int nz_mnt_guard_init(void) {
     ret = nz_resolve_symbols();
     if (ret) {
         nz_state_error = true;
-        pr_err("neozygisk_mnt_guard: symbol resolution failed: %d\n", ret);
+        nz_pr_err("neozygisk_mnt_guard: symbol resolution failed: %d\n", ret);
         return ret;
     }
 
     ret = nz_install_hook();
     if (ret) {
         nz_state_error = true;
-        pr_err("neozygisk_mnt_guard: copy_mnt_ns patch failed: %d\n", ret);
+        nz_pr_err("neozygisk_mnt_guard: copy_mnt_ns patch failed: %d\n", ret);
         return ret;
     }
 
     nz_active = true;
-    pr_info("neozygisk_mnt_guard: patched copy_mnt_ns=%s normalize=%u unmount=%u mode=%s words=%d\n",
-            nz_expose_addresses ? "resolved" : "hidden", nz_normalize ? 1 : 0,
-            nz_unmount_available ? 1 : 0, nz_patch_mode, nz_patch_words);
+    nz_pr_info("neozygisk_mnt_guard: patched copy_mnt_ns=%s normalize=%u "
+               "unmount=%u mode=%s words=%d\n",
+               nz_expose_addresses ? "resolved" : "hidden",
+               nz_normalize ? 1 : 0, nz_unmount_available ? 1 : 0,
+               nz_patch_mode, nz_patch_words);
     if (nz_expose_addresses)
-        pr_info("neozygisk_mnt_guard: copy_mnt_ns address=%#lx\n",
-                nz_copy_mnt_ns_addr);
+        nz_pr_info("neozygisk_mnt_guard: copy_mnt_ns address=%#lx\n",
+                   nz_copy_mnt_ns_addr);
     return 0;
 }
 
@@ -1450,7 +1467,6 @@ void nz_mnt_guard_exit(void) {
     if (!nz_active && !nz_patched && !nz_trampoline) {
         nz_flush_pending_ns();
         if (nz_proc_status) proc_remove(nz_proc_status);
-        if (nz_proc_dir) proc_remove(nz_proc_dir);
         nz_proc_status = NULL;
         nz_proc_dir = NULL;
         return;
@@ -1485,9 +1501,8 @@ void nz_mnt_guard_exit(void) {
     nz_flush_pending_ns();
 
     if (nz_proc_status) proc_remove(nz_proc_status);
-    if (nz_proc_dir) proc_remove(nz_proc_dir);
     nz_proc_status = NULL;
     nz_proc_dir = NULL;
     nz_active = false;
-    pr_info("neozygisk_mnt_guard: unloaded\n");
+    nz_pr_info("neozygisk_mnt_guard: unloaded\n");
 }

@@ -1,51 +1,51 @@
 # NeoZygisk kernel modules
 
-本目录构建两个模块：
+本目录构建发布用运行时模块：
 
 - `neozygisk_kernel.ko`：发布用运行时模块，包含 lifecycle、path_hide、mnt_guard
   三个 feature。
-- `neozygisk_mnt_audit.ko`：只读挂载审计，开发/验证用，不随 Release 打包。
+
+只读挂载审计模块 `neozygisk_mnt_audit.ko` 已拆到
+[`kernel_audit/`](../kernel_audit/README.md)，开发/验证用，不随 Release 打包。
 
 lifecycle/path_hide 不修改内核 text。`mnt_guard=1` 会 inline hook `copy_mnt_ns`，
 用一个 CFI 签名一致的空壳 trampoline 调用原函数，然后在新 namespace 安装前做
 传播归一化和模块挂载过滤。
 
-下面的 H0/H1 结果最初来自拆分模块；单模块合并版已在 arm64 真机完成 2 次冷启动验证：
-`/proc/modules` 只剩 `neozygisk_kernel`，path_hide 对 app uid 正常返回 `ENOENT`，
-lifecycle 下 `zygote64` 重启后重新注入且模块挂载为 0；DuckDetector 的
-`Zygote next 挂载视图` 显示正常。
+上一版发布配置在 arm64 真机完成多次冷启动验证：`hide_module=1` 时
+`/proc/modules` 不再出现 `neozygisk_kernel`，`/sys/module/neozygisk_kernel`
+不存在；path_hide 对 app uid 正常返回 `ENOENT`，lifecycle 下
+monitor 正常接收事件，mnt_guard 保持 `takeover=1`。LKM_Neko 延迟加载后仍保持
+`active=3`，两边可以共存。2026-12-08 的最终构建进一步改为整体移除 sysfs 目录，
+并在 `hide_module=1` 时静默模块自身日志；该构建已通过编译和 manifest 校验，
+并已在 PJZ110 上完成最终 Release 的冷启动验证。
 
 ## 挂载审计
 
-用 kretprobe 观察 `path_mount()` / `path_umount()` 的返回值，把事件写入固定环形
-缓冲，通过 `/proc/neozygisk_mnt_audit` 读取。
+只读挂载审计模块及其测试工具位于独立目录
+[`kernel_audit/`](../kernel_audit/README.md)。构建、事件 ABI、测试工具和加载
+说明见该目录 README；`neozygisk_mnt_audit.ko` 不随 Release 打包。
 
-## 事件 ABI
+## Proc 接口
 
-```text
-abi_magic=0x4e5a4d41 abi_version=4 record_size=80 max_events=4096
-```
+### proc 伪装名映射
 
-每条记录：
+`neozygisk_kernel.ko` 的运行时 proc 入口统一放在 `/proc/soc_info` 下。这些名字
+故意使用常见 SoC 信息语义；它们不是从设备硬件读取的数据，而是 NeoZygisk 的
+内核接口。后续接手者不要按文件名猜测功能，应以下表为准：
 
-```text
-seq ts_ns pid tgid uid gid op flags aux ret ns_inode ns_ptr comm
-```
+| proc 路径 | 原路径 | 真实用途 | 访问权限 |
+| --- | --- | --- | --- |
+| `/proc/soc_info/cpu` | `/proc/neozygisk_lifecycle` | lifecycle 事件环形缓冲读取，支持 `poll()`；也接受 `on/off/clear/track/untrack` 控制命令。monitor 通过它接收 fork/exec/exit 事件。 | `0600` |
+| `/proc/soc_info/cores` | `/proc/neozygisk_lifecycle_status` | lifecycle 只读状态，包括事件计数、tracked pid、drop 计数和 ABI 版本。 | `0400` |
+| `/proc/soc_info/chip_id` | `/proc/neozygisk_path_hide` | path_hide 的控制与状态入口：读取统计；写入 `on/off/refresh` 控制隐藏开关和目标路径刷新。 | `0600` |
+| `/proc/soc_info/revision` | `/proc/neozygisk_mnt_guard/status` | mnt_guard 只读状态，包括 `patched/normalize/takeover`、卸载统计和锁审计。zygiskd 启动时读取它决定是否跳过 userspace mount cleanup。 | `0400` |
 
-- `op=1`：`path_mount`
-- `op=2`：`path_umount`
-- `op=3`：`move_mount`
-- `op=4`：`fsmount`
-- `op=5`：`open_tree`
-- `op=6`：`mount_setattr`
-- `aux`：`fsmount` 的 `ms_flags` 或 `mount_setattr` 的 `usize`，其他操作为 0
-- `ret`：内核返回值，负数即 errno
-- `ns_inode`：mount namespace 的 nsfs inode，优先用作关联键
-- `ns_ptr`：mount namespace 指针，仅用于同一 boot 内诊断
-- 缓冲上限 4096 条，溢出时丢最旧记录并递增 `dropped`
+权限均为 root-only。目录 `/proc/soc_info` 由 `neozygisk_kernel.ko` 创建并随模块
+卸载删除；在常驻生命周期下，它到冷重启为止都存在。
 
-读取时只允许一个读者；读者会拿到打开时的完整环形快照。快照使用 seqcount 重试，
-高并发写入时最多重试 8 次，仍不一致则退回持写锁复制并标记 `snapshot_incomplete=1`。
+`neozygisk_mnt_audit.ko` 是独立调试模块（源码在 `kernel_audit/`），不属于
+`/proc/soc_info` 目录，仍使用自己的 `/proc/neozygisk_mnt_audit` 入口。
 
 ## 构建
 
@@ -58,8 +58,8 @@ make -C ~/linux-6.6.118 M=$(pwd) ARCH=arm64 \
   WERROR=0 modules
 ```
 
-`mnt_namespace` 的 `ns.inum` 需要内核私有头 `fs/mount.h`，Makefile 已加
-`-I$(srctree)/fs`。升级内核时要重新核对这个私有结构。
+本目录与 `kernel_audit/` 的 Makefile 都引用内核私有头 `fs/mount.h`，并加了
+`-I$(srctree)/fs`。升级内核时要重新核对相关私有结构。
 
 发布产物目录还包含构建清单和许可证声明（`.ko` 由本地构建产生，不提交到仓库）：
 
@@ -83,30 +83,6 @@ NOTICE 哈希、ELF 架构和 `vermagic`：
 pwsh -NoProfile -File kernel_module/tests/verify_build_manifest.ps1
 ```
 
-## 测试工具
-
-`tests/mountapi_probe.c` 会触发 `move_mount`、`fsmount`、`open_tree` 和
-`mount_setattr`：
-
-```sh
-aarch64-linux-gnu-gcc -static -O2 -o mountapi_probe tests/mountapi_probe.c
-```
-
-推到设备后以 root 运行；它会创建并清理 `/data/local/tmp/nz_api_*`。
-
-## 加载与读取
-
-```sh
-insmod neozygisk_mnt_audit.ko
-cat /proc/neozygisk_mnt_audit
-echo off > /proc/neozygisk_mnt_audit
-echo clear > /proc/neozygisk_mnt_audit
-echo on > /proc/neozygisk_mnt_audit
-rmmod neozygisk_mnt_audit
-```
-
-模块只记录事件，不修改任何 mount namespace，也不持有或转发 namespace FD。
-
 ## 路径隐藏
 
 `neozygisk_kernel.ko path_hide=1` 用 `vfs_getattr` kretprobe 按 inode 匹配目标路径，对
@@ -117,15 +93,20 @@ rmmod neozygisk_mnt_audit
 用户拷贝 API，而目标 stock 内核未导出可用符号。因此当前实现只保留按 inode 匹配的
 `vfs_getattr` 主探针，避免引入原子上下文违规、私有 ABI 依赖和新的 CFI 风险。
 
-默认 `path_hide=0`，避免误加载就改变设备行为：
+模块参数本身的默认值是 `path_hide=0`；发布配置
+`kernel-modules.conf` 会显式传入 `path_hide=1`。手动 `insmod` 且不传参数时
+仍保持关闭，避免误加载就改变设备行为：
 
 ```sh
 insmod neozygisk_kernel.ko path_hide=1
-cat /proc/neozygisk_path_hide
-echo refresh > /proc/neozygisk_path_hide
-echo off > /proc/neozygisk_path_hide
+cat /proc/soc_info/chip_id
+echo refresh > /proc/soc_info/chip_id
+echo off > /proc/soc_info/chip_id
 rmmod neozygisk_kernel
 ```
+
+上面的 `rmmod` 仅适用于 `hide_module=0`。发布配置 `hide_module=1` 时没有运行时
+unhide/unload 入口，更新或卸载依赖冷重启。
 
 已在 arm64 真机（Android 17 / stock 内核）实测：app uid 的 `stat` 返回 `ENOENT`，
 root 保持可见，DuckDetector 的 `NeoZygisk directory` 告警消失。
@@ -153,7 +134,7 @@ enabled=0|1
 path=<target>
 resolved=0|1
 hidden=<vfs_getattr 覆盖次数>
-allowed=<uid 0/1000 放行次数>
+allowed=<uid < 10000 放行次数>
 errors=<原调用失败次数>
 refresh_failures=<解析失败次数>
 last_errno=<最近错误>
@@ -167,14 +148,14 @@ abi=1
 限制：
 
 - 只覆盖 `stat` 家族；`access()`、`readdir` / `getdents64` 不处理。
-- `path_hide=0` 时 feature 不初始化，也不会创建 `/proc/neozygisk_path_hide`。
+- `path_hide=0` 时 feature 不初始化，也不会创建 `/proc/soc_info/chip_id`。
 - 该模块只改变特定调用者的返回值，不修改文件内容，也不改 SELinux 策略。
 
 ## 生命周期事件
 
 `neozygisk_kernel.ko lifecycle=1` 挂 `sched_process_fork`、`sched_process_exec` 和
 `sched_process_free`，把固定 336 字节的事件写入
-`/proc/neozygisk_lifecycle`。该 proc 文件支持 `poll()`，monitor 会把它加入自己的
+`/proc/soc_info/cpu`。该 proc 文件支持 `poll()`，monitor 会把它加入自己的
 epoll 循环；模块不在时 monitor 安静回退到原有的 250ms / 1s / 10s 轮询恢复。
 
 事件 ABI 1：
@@ -197,11 +178,13 @@ seq ts_ns pid tgid ppid old_pid uid gid comm parent_comm filename
 
 ```sh
 insmod neozygisk_kernel.ko lifecycle=1 path_hide=1
-cat /proc/neozygisk_lifecycle_status
+cat /proc/soc_info/cores
 rmmod neozygisk_kernel
 ```
 
-控制命令写入 `/proc/neozygisk_lifecycle`：
+同样地，只有 `hide_module=0` 时才能直接 `rmmod`；发布配置需要冷重启。
+
+控制命令写入 `/proc/soc_info/cpu`：
 
 ```text
 on
@@ -211,9 +194,13 @@ track <pid>
 untrack <pid>
 ```
 
-monitor 在 init 已 detach 时收到 init fork 事件，会先检查目标是否仍指向
-`/system/bin/init` 或 `stub_zygote`，再 `PTRACE_SEIZE(child, PTRACE_O_TRACEFORK |
-PTRACE_O_TRACEEXEC)`；如果已经 exec 或 seize 失败，就交给现有稳态扫描/rearm。
+monitor 在 init 已 detach 时收到 init fork 事件，会先判断是否真的处于 zygote
+丢失/重挂窗口：只有稳态跟踪到 zygote 消失、rearm 已排队，或 zygote 状态为
+needs-restart 时，才对仍指向 `/system/bin/init` 或 `stub_zygote` 的子进程执行
+`PTRACE_SEIZE(child, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC)`；如果已经 exec 或
+seize 失败，就交给现有稳态扫描/rearm。普通 init 服务（例如 ColorOS 的
+`wifisar`）的 fork 会被忽略，避免抢占服务启动或吞掉 init 对 oneshot 子进程的
+SIGCHLD 回收。
 
 模块需要在 monitor 启动前加载（例如 KernelSU 的 `post-fs-data`）；monitor 只在
 启动时打开一次事件源。晚加载需要先 `zygisk-ptrace64 ctl exit` 再重新启动 monitor。
@@ -225,7 +212,21 @@ PTRACE_O_TRACEEXEC)`；如果已经 exec 或 seize 失败，就交给现有稳�
 
 - 事件是 best-effort；fork 到用户态 wakeup 之间仍有 µs–ms 延迟。
 - 已在 arm64 真机 / stock 内核上实测；其它 OTA 或内核版本需要重新编译并核对 ABI。
-- 该模块不隐藏自己，`/proc/modules` 可见；按需再评估 `hidemod`。
+- `hide_module` 模块参数默认 `false`；发布配置 `kernel-modules.conf` 当前为
+  `hide_module=1`。
+- `hide_module=0` 时不隐藏自己，`/proc/modules` 可见。
+- `hide_module=1` 采用常驻生命周期：模块状态在 `MODULE_STATE_LIVE` 后切回
+  `MODULE_STATE_UNFORMED`，从常规模块列表、`/proc/kallsyms` 和常规
+  `find_module()` 路径消失；`module_init` 在返回前用 `kobject_del()` 移除整个
+  `/sys/module/<name>`（包括 `initstate`、`parameters`、`taint`、`sections`），
+  并设置 `uevent_suppress`，避免 `do_init_module()` 的 `KOBJ_ADD` 和随后的
+  `KOBJ_REMOVE` 把模块名送进 uevent/dmesg。该模式没有运行时 unhide/unload
+  入口，更新或卸载依赖冷重启。启用前必须重新验证当前内核 ABI。
+- `hide_module=1` 时模块自身的 `pr_info` / `pr_warn` / `pr_err` 改走
+  `pr_debug`；目标内核未启用 `CONFIG_DYNAMIC_DEBUG`，默认不会写入 dmesg。
+  `MODULE_INFO(intree, "Y")` 用来避免模块加载器打印 out-of-tree 警告并设置
+  本模块的 OOT taint 位。模块加载器的 audit 记录、KernelSU 的加载路径日志和
+  SELinux 对 `.ko` 路径的拒绝日志不属于模块自身日志，仍需在用户态/管理器侧处理。
 
 ## 挂载隔离
 
@@ -243,7 +244,7 @@ PTRACE_O_TRACEEXEC)`；如果已经 exec 或 seize 失败，就交给现有稳�
 状态口：
 
 ```sh
-cat /proc/neozygisk_mnt_guard/status
+cat /proc/soc_info/revision
 ```
 
 主要字段：
@@ -362,7 +363,8 @@ lock_last_phase   # 1=entry, 2=return
 ```
 
 目标内核没有 lockdep。`namespace_sem` 通过 owner 指针区分“当前任务持有”和
-“其它任务并发持有”；只有 self-held 才 `WARN_ONCE`。`mount_lock` 只能做
+“其它任务并发持有”；只有 self-held 且 `hide_module=0` 才 `WARN_ONCE`，
+`hide_module=1` 时该提示降为 `pr_debug`。`mount_lock` 只能做
 保守的“任一持有者”检查，因此只累计 `lock_mount_hash_held`，不再发出
 `WARN_ONCE`，避免并发持有者污染启动日志。POC 建议：
 
@@ -376,7 +378,7 @@ insmod neozygisk_kernel.ko lifecycle=0 path_hide=0 mnt_guard=1 normalize=0 \
 
 ### 用户态分工
 
-`zygiskd` 启动时读取 `/proc/neozygisk_mnt_guard/status`，并把两项能力通过
+`zygiskd` 启动时读取 `/proc/soc_info/revision`，并把两项能力通过
 `GetCapabilities` 传给 loader：
 
 - guard 已加载且 patch 成功：`KERNEL_MNT_GUARD`。
@@ -403,7 +405,7 @@ userspace_cleanup=auto
 手动联调时也可以用 `NZ_MNT_GUARD_USERSPACE` 环境变量覆盖配置文件。
 
 WebUI 的 “Kernel modules” 卡片新增 “Mount guard” 行，读取
-`/proc/neozygisk_mnt_guard/status`，显示 guard 状态以及 `patched`、`normalize`、
+`/proc/soc_info/revision`，显示 guard 状态以及 `patched`、`normalize`、
 namespace/privatized/failure/residual 计数。
 
 ## 打包
@@ -413,7 +415,11 @@ namespace/privatized/failure/residual 计数。
 `kernel/arm64/`，并自动生成 `.sha256`。安装脚本只在这个文件存在时提取；
 `post-fs-data.sh` 只加载一次运行时模块：
 
-1. `neozygisk_kernel.ko lifecycle=1 path_hide=1 mnt_guard=1`
+`post-fs-data.sh` 在加载前会检查 `/proc/soc_info/{cpu,cores,chip_id,revision}`
+或 `/proc/modules`。同一启动周期内再次执行时跳过重复 `insmod`，避免隐藏模块
+的 `MODULE_STATE_UNFORMED` 状态让内核加载器等待同名模块完成初始化。
+
+1. `neozygisk_kernel.ko lifecycle=1 path_hide=1 mnt_guard=1 hide_module=1`
 2. 启动 monitor（`stage post-fs-data`）
 
 开关在模块目录的 `kernel-modules.conf`：
@@ -422,10 +428,72 @@ namespace/privatized/failure/residual 计数。
 lifecycle=1
 path_hide=1
 mnt_guard=1
+hide_module=1
 userspace_cleanup=auto
 ```
 
-`0` 表示对应 feature 不初始化。`mnt_guard=1` 已是 P0/P1 验证后的发布默认值；
-需要回退时改回 `0` 并冷启动。
+`lifecycle/path_hide/mnt_guard` 的 `0` 表示对应 feature 不初始化；
+`hide_module=0` 表示模块保持可见。`mnt_guard=1` 和 `hide_module=1` 已是发布
+默认值；需要回退时改回 `0` 并冷启动。
 加载失败只写 log，不阻断启动；内核不支持时 monitor 会自动回退到用户态轮询，
 路径隐藏也保持关闭。
+
+## Release 构建状态
+
+2026-12-08 在 OnePlus PJZ110 / Linux `6.6.118-android15-8` 上完成了以下两版
+历史 Release 的冷启动验证。
+
+```text
+ZIP: NeoZygisk-v2.4-328-1c63b24-release.zip
+SHA256: 5AC32585F7BAF294C016015DEB5703E0F420F10ADA499FFB674C7E31C2EDF03F
+KO SHA256: 4A1C4BDE0A7E823475A4ABA1B9912258C204BDA837676F6BDA058935544DA5D9
+```
+
+```text
+ZIP: NeoZygisk-v2.4-328-1c63b24-release.zip
+SHA256: BB74B14F820E508CF02DF2822E81853924A406E4941A686EB0501BBB3049847F
+KO SHA256: 9F9797E9DE72227AF20B5BDCADAC8C9C12B8BCCC3F7416332BF3466EE84C4AD6
+```
+
+```text
+ZIP: NeoZygisk-v2.4-329-d926cd5-release.zip
+SHA256: 9A1C2D54FDB8E5A5F06CD3FED8776AAA7DD31316AF6654870A23B81C0C27D2CC
+KO SHA256: 20017B5377785CFB2219D6F9440EEE1EC00D5172A94D35C652B57B6DDCE5A6B5
+```
+
+这些构建使用不同版本名或同名 ZIP，按 SHA256 区分。最后一版
+`NeoZygisk-v2.4-329-d926cd5-release.zip` 已在 PJZ110 上安装并冷启动验证：
+模块未出现在 `/proc/modules`、`/sys/module`，monitor 为 tracing/injected/running，
+`mnt_guard` 为 `patched=1 normalize=1 takeover=1`，app UID 的 `stat` 返回 `ENOENT`。
+
+### sysfs / dmesg 强化
+
+- `hide_module=1` 在 `module_init` 返回前调用 `kobject_del()`，整个
+  `/sys/module/<name>` 目录（含 `initstate`、`parameters`、`taint`、
+  `sections`）被移除。
+- 同一路径设置 `kobj->uevent_suppress = 1`，`do_init_module()` 随后的
+  `KOBJ_ADD` 被丢弃；因为 `KOBJ_ADD` 没有发出，`kobject_del()` 也不会补发
+  `KOBJ_REMOVE`。
+- `hide_module=1` 时模块自身的普通日志走 `pr_debug`；目标内核未启用
+  `CONFIG_DYNAMIC_DEBUG`，默认不会进入 dmesg。`MODULE_INFO(intree, "Y")`
+  避免 loader 打印 out-of-tree 警告并设置本模块的 OOT taint 位。
+
+### 5.15 不兼容内核回退验证
+
+2026-12-08 在 Android 16 / Linux
+`5.15.180-android13-8-o-01174` 上测试同日的 Release，内核模块因 KMI 不兼容拒绝加载。
+
+```text
+neozygisk_kernel: disagrees about version of symbol module_layout
+```
+
+模块加载失败后，用户态继续运行。
+
+- `zygisk-ptrace64 status --raw` 报告
+  `monitor: tracing (init detached)`、`zygote64: injected`、
+  `daemon64: running`。
+- 启动普通应用成功；mountprobe 以 app uid 运行，报告 `module_mounts=0`，
+  说明 userspace mount cleanup 回退生效。
+- 内核 lifecycle 事件源缺失时 monitor 使用轮询恢复路径。
+- 不涉及内核辅助能力的功能正常；`path_hide` 和 `mnt_guard` 在这台设备上
+  不可用，这是 KMI 不兼容下的预期降级，不是用户态故障。

@@ -15,45 +15,57 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/proc_fs.h>
 
 #include "neozygisk_kernel.h"
 
 static bool nz_lifecycle_active;
 static bool nz_path_hide_active;
 static bool nz_mnt_guard_active;
+bool nz_hide_module_enabled;
+
+struct proc_dir_entry *nz_proc_root;
+
+module_param_named(hide_module, nz_hide_module_enabled, bool, 0644);
+MODULE_PARM_DESC(hide_module,
+                 "Hide the resident module from module lists, sysfs and dmesg "
+                 "until the next cold reboot (default: false)");
 
 static int __init nz_kernel_init(void) {
     bool any = false;
     int ret;
 
+    nz_proc_root = proc_mkdir(NZ_PROC_ROOT, NULL);
+    if (!nz_proc_root) return -ENOMEM;
+
     if (nz_lifecycle_enabled) {
         ret = nz_lifecycle_init();
         if (ret) {
-            pr_err("neozygisk_kernel: lifecycle init failed: %d\n", ret);
+            nz_pr_err("neozygisk_kernel: lifecycle init failed: %d\n", ret);
         } else {
             nz_lifecycle_active = true;
             any = true;
         }
     } else {
-        pr_info("neozygisk_kernel: lifecycle disabled\n");
+        nz_pr_info("neozygisk_kernel: lifecycle disabled\n");
     }
 
     if (nz_path_hide_enabled) {
         ret = nz_path_hide_init();
         if (ret) {
-            pr_err("neozygisk_kernel: path_hide init failed: %d\n", ret);
+            nz_pr_err("neozygisk_kernel: path_hide init failed: %d\n", ret);
         } else {
             nz_path_hide_active = true;
             any = true;
         }
     } else {
-        pr_info("neozygisk_kernel: path_hide disabled\n");
+        nz_pr_info("neozygisk_kernel: path_hide disabled\n");
     }
 
     if (nz_mnt_guard_enabled) {
         ret = nz_mnt_guard_init();
         if (ret) {
-            pr_warn("neozygisk_kernel: mnt_guard unavailable: %d\n", ret);
+            nz_pr_warn("neozygisk_kernel: mnt_guard unavailable: %d\n", ret);
         } else {
             nz_mnt_guard_active = true;
             any = true;
@@ -61,22 +73,31 @@ static int __init nz_kernel_init(void) {
     }
 
     if (!any) {
-        pr_err("neozygisk_kernel: no features enabled "
-               "(lifecycle=%u path_hide=%u mnt_guard=%u)\n",
-               nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
-               nz_mnt_guard_enabled ? 1 : 0);
+        nz_pr_err("neozygisk_kernel: no features enabled "
+                  "(lifecycle=%u path_hide=%u mnt_guard=%u)\n",
+                  nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
+                  nz_mnt_guard_enabled ? 1 : 0);
         goto err_rollback;
     }
 
-    pr_info("neozygisk_kernel: loaded lifecycle=%u path_hide=%u mnt_guard=%u\n",
-            nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
-            nz_mnt_guard_enabled ? 1 : 0);
+    nz_pr_info("neozygisk_kernel: loaded lifecycle=%u path_hide=%u mnt_guard=%u\n",
+               nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
+               nz_mnt_guard_enabled ? 1 : 0);
+    if (nz_hide_module_enabled) {
+        ret = nz_module_hide_prepare();
+        if (ret) {
+            nz_pr_err("neozygisk_kernel: module hide failed: %d\n", ret);
+            goto err_rollback;
+        }
+    }
     return 0;
 
 err_rollback:
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
     if (nz_lifecycle_active) nz_lifecycle_exit();
+    proc_remove(nz_proc_root);
+    nz_proc_root = NULL;
 
     nz_mnt_guard_active = false;
     nz_path_hide_active = false;
@@ -93,11 +114,13 @@ static void __exit nz_kernel_exit(void) {
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
     if (nz_lifecycle_active) nz_lifecycle_exit();
+    if (nz_proc_root) proc_remove(nz_proc_root);
+    nz_proc_root = NULL;
 
     nz_mnt_guard_active = false;
     nz_path_hide_active = false;
     nz_lifecycle_active = false;
-    pr_info("neozygisk_kernel: unloaded\n");
+    nz_pr_info("neozygisk_kernel: unloaded\n");
 }
 
 module_init(nz_kernel_init);
@@ -107,3 +130,10 @@ MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Saran");
 MODULE_DESCRIPTION("NeoZygisk runtime kernel features");
 MODULE_VERSION("0.2");
+
+/*
+ * The runtime is externally built, but hide_module=1 must not leave the
+ * kernel's out-of-tree taint/warning behind.  This is metadata only; it does
+ * not change symbol or ABI checks.
+ */
+MODULE_INFO(intree, "Y");

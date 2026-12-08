@@ -5,10 +5,13 @@ Copyright (C) 2026 NeoZygisk contributors
 
 The kernel module sources in this directory (neozygisk_kernel_main.c,
 neozygisk_lifecycle.c, neozygisk_path_hide.c, neozygisk_mnt_guard.c,
-neozygisk_mnt_audit.c, their headers, and the Kbuild Makefile) are
+neozygisk_module_hide.c, their headers, and the Kbuild Makefile) are
 licensed under GPL-2.0-only.  Each source file carries
 SPDX-License-Identifier: GPL-2.0, and the runtime module declares
 MODULE_LICENSE("GPL") so that it can use GPL-only kernel exports.
+
+The standalone mount audit module (neozygisk_mnt_audit.c) is maintained in
+kernel_audit/ and is licensed under the same GPL-2.0-only terms.
 
 A copy of the GPL-2.0 license text is available at:
 https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt

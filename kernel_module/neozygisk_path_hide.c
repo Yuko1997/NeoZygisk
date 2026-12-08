@@ -9,7 +9,7 @@
  * vfs_getattr() for the matching caller.
  *
  * Control interface:
- *   /proc/neozygisk_path_hide
+ *   /proc/soc_info/chip_id
  *
  * Commands accepted by write():
  *   on | enable=1
@@ -124,8 +124,8 @@ static int nz_resolve_target(void) {
     }
 
     atomic_set(&nz_last_errno, 0);
-    pr_info("neozygisk_path_hide: hiding %s ino=%lu\n", nz_target_path,
-            d_inode(new_target->dentry)->i_ino);
+    nz_pr_info("neozygisk_path_hide: hiding %s ino=%lu\n", nz_target_path,
+               d_inode(new_target->dentry)->i_ino);
     return 0;
 }
 
@@ -139,8 +139,8 @@ static void nz_resolve_work_fn(struct work_struct *work) {
     }
 
     if (++nz_resolve_retries >= NZ_HIDE_RETRIES) {
-        pr_warn("neozygisk_path_hide: giving up on %s after %u retries: %d\n", nz_target_path,
-                nz_resolve_retries, ret);
+        nz_pr_warn("neozygisk_path_hide: giving up on %s after %u retries: %d\n",
+                   nz_target_path, nz_resolve_retries, ret);
         nz_resolve_retries = 0;
         return;
     }
@@ -241,16 +241,16 @@ static int nz_proc_show(struct seq_file *m, void *v) {
 static int nz_proc_open(struct inode *inode, struct file *file) {
     int ret;
 
-    if (!try_module_get(THIS_MODULE)) return -ENODEV;
+    if (!nz_module_get()) return -ENODEV;
     ret = single_open(file, nz_proc_show, NULL);
-    if (ret) module_put(THIS_MODULE);
+    if (ret) nz_module_put();
     return ret;
 }
 
 static int nz_proc_release(struct inode *inode, struct file *file) {
     const int ret = single_release(inode, file);
 
-    module_put(THIS_MODULE);
+    nz_module_put();
     return ret;
 }
 
@@ -300,15 +300,16 @@ int nz_path_hide_init(void) {
 
     INIT_DELAYED_WORK(&nz_resolve_work, nz_resolve_work_fn);
 
-    nz_proc = proc_create("neozygisk_path_hide", 0600, NULL, &nz_proc_ops);
+    nz_proc = proc_create("chip_id", 0600, nz_proc_root, &nz_proc_ops);
     if (!nz_proc) {
-        pr_err("neozygisk_path_hide: failed to create proc entry\n");
+        nz_pr_err("neozygisk_path_hide: failed to create proc entry\n");
         return -ENOMEM;
     }
 
     ret = register_kretprobe(&nz_stat_probe);
     if (ret) {
-        pr_err("neozygisk_path_hide: vfs_getattr kretprobe failed: %d\n", ret);
+        nz_pr_err("neozygisk_path_hide: vfs_getattr kretprobe failed: %d\n",
+                  ret);
         proc_remove(nz_proc);
         nz_proc = NULL;
         return ret;
@@ -316,13 +317,15 @@ int nz_path_hide_init(void) {
 
     ret = nz_resolve_target();
     if (ret) {
-        pr_warn("neozygisk_path_hide: %s is not available yet: %d\n", nz_target_path, ret);
+        nz_pr_warn("neozygisk_path_hide: %s is not available yet: %d\n",
+                   nz_target_path, ret);
         schedule_delayed_work(&nz_resolve_work, NZ_HIDE_RETRY_INTERVAL);
     }
 
     nz_path_hide_active = true;
-    pr_info("neozygisk_path_hide: loaded, path_hide=%u control=/proc/neozygisk_path_hide\n",
-            nz_path_hide_enabled ? 1 : 0);
+    nz_pr_info("neozygisk_path_hide: loaded, path_hide=%u "
+               "control=/proc/soc_info/chip_id\n",
+               nz_path_hide_enabled ? 1 : 0);
     return 0;
 }
 
@@ -347,5 +350,5 @@ void nz_path_hide_exit(void) {
     }
 
     nz_path_hide_active = false;
-    pr_info("neozygisk_path_hide: unloaded\n");
+    nz_pr_info("neozygisk_path_hide: unloaded\n");
 }

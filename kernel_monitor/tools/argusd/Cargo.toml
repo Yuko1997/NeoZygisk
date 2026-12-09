@@ -1,0 +1,9 @@
+[package]
+name = "argusd"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[dependencies]
+argus-abi = { path = "../argus-abi" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }

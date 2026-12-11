@@ -79,8 +79,10 @@ kernel_module_loaded() {
 
 lifecycle=$(kernel_setting lifecycle 1)
 path_hide=$(kernel_setting path_hide 1)
+path_hide_min_uid=$(kernel_setting path_hide_min_uid 10000)
 mnt_guard=$(kernel_setting mnt_guard 1)
 hide_module=$(kernel_setting hide_module 0)
+respect_app_profile=$(kernel_setting respect_app_profile 1)
 root_manager=$(kernel_text_setting root_manager auto)
 
 case "$root_manager" in
@@ -98,13 +100,28 @@ case "$root_manager" in
     ;;
 esac
 
+# Resolve the common `auto` value from the running manager.  The mount guard
+# needs to know that KernelSU owns the per-app unmount policy, so a missing
+# policy symbol disables kernel-side unmounting instead of falling back to the
+# old "unmount every namespace" behavior.
+if [ -z "$root_manager" ]; then
+  if [ "$KSU" = "true" ] || [ -e /data/adb/ksud ]; then
+    root_manager=KSU
+  elif [ "$APATCH" = "true" ] || [ -e /data/adb/apd ]; then
+    root_manager=APatch
+  elif [ -e /data/adb/magisk ]; then
+    root_manager=magisk
+  fi
+fi
+
 if [ "$lifecycle" = "1" ] || [ "$path_hide" = "1" ] || [ "$mnt_guard" = "1" ]; then
   if kernel_module_loaded; then
     log -p i -t NeoZygisk "kernel module is already loaded; skipping insmod"
   else
     load_kernel_module neozygisk_kernel "$MODDIR/kernel/neozygisk_kernel.ko" \
-      lifecycle="$lifecycle" path_hide="$path_hide" mnt_guard="$mnt_guard" \
-      hide_module="$hide_module" root_manager="$root_manager"
+      lifecycle="$lifecycle" path_hide="$path_hide" min_uid="$path_hide_min_uid" \
+      mnt_guard="$mnt_guard" hide_module="$hide_module" \
+      root_manager="$root_manager" respect_app_profile="$respect_app_profile"
   fi
 else
   log -p i -t NeoZygisk "all kernel features are disabled"

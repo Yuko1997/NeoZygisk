@@ -543,15 +543,41 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
     flags |= APP_FORK_AND_SPECIALIZE;
 
     if (zygiskd::KernelMountGuardTakeover()) {
-        // The kernel guard cleans every new mount namespace before it is installed, so a
-        // second unmount pass here would only repeat work and add boot latency.
-        LOGV("kernel mount guard owns cleanup; skipping userspace zygote unmount");
+        if (!g_hook->zygote_unmounted) {
+            info_flags = zygiskd::GetProcessFlags(args.app->uid);
+            const bool app_exempt =
+                (info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) != 0;
+            const bool wants_zygote_cleanup =
+                !app_exempt &&
+                ((info_flags & UNMOUNT_MASK) == UNMOUNT_MASK ||
+                 (process != nullptr && strcmp(process, "webview_zygote") == 0));
+            if (wants_zygote_cleanup && zygiskd::CleanNamespaceInPlace(getpid())) {
+                g_hook->zygote_unmounted = true;
+                LOGV("kernel mount guard cleaned zygote mount namespace in place");
+            }
+        }
     } else if (!g_hook->zygote_unmounted && g_hook->zygote_traces.size() == 0) {
         info_flags = zygiskd::GetProcessFlags(args.app->uid);
 
-        g_hook->zygote_traces = check_zygote_traces(info_flags);
+        // App Profile is authoritative: an app that disabled "umount modules" must not
+        // trigger a global zygote cleanup just because it was the first process to
+        // specialize. A later app that does want the clean view can still do it.
+        const bool app_exempt =
+            (info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) != 0;
+        const bool wants_zygote_cleanup =
+            !app_exempt &&
+            ((info_flags & UNMOUNT_MASK) == UNMOUNT_MASK ||
+             (process != nullptr && strcmp(process, "webview_zygote") == 0));
 
-        if (!abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
+        if (wants_zygote_cleanup) {
+            g_hook->zygote_traces = check_zygote_traces(info_flags);
+        } else {
+            LOGV("[%s] keeps the zygote mount view because its App Profile disables unmount",
+                 process != nullptr ? process : "<unknown>");
+        }
+
+        if (wants_zygote_cleanup &&
+            !abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
             auto removal_predicate = [](const mount_info &trace) {
                 LOGV("unmounting %s (mnt_id: %u)", trace.target.c_str(), trace.id);
                 if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {

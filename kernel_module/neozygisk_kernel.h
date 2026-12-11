@@ -16,10 +16,15 @@ extern bool nz_module_hidden;
 
 /*
  * hide_module=1 keeps the resident module out of procfs, sysfs and kallsyms.
- * It must also keep the module name out of dmesg.  pr_debug() is disabled by
- * default on the target kernel (CONFIG_DYNAMIC_DEBUG is not set), while still
- * being available to build-time diagnostics.
+ * It must also keep the module name out of dmesg.  When built with
+ * NZ_STEALTH=1, log format strings are compiled out completely via no_printk()
+ * so they do not even reside in .rodata.
  */
+#ifdef NZ_STEALTH
+#define nz_pr_info(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#define nz_pr_warn(fmt, ...) no_printk(fmt, ##__VA_ARGS__)
+#define nz_pr_err(fmt, ...)  no_printk(fmt, ##__VA_ARGS__)
+#else
 #define nz_pr_info(fmt, ...)                    \
     do {                                        \
         if (READ_ONCE(nz_hide_module_enabled))  \
@@ -43,6 +48,7 @@ extern bool nz_module_hidden;
         else                                    \
             pr_err(fmt, ##__VA_ARGS__);         \
     } while (0)
+#endif
 
 int nz_lifecycle_init(void);
 void nz_lifecycle_exit(void);
@@ -51,6 +57,8 @@ void nz_path_hide_exit(void);
 int nz_mnt_guard_init(void);
 void nz_mnt_guard_exit(void);
 int nz_module_hide_prepare(void);
+void nz_module_hide_exit(void);
+unsigned long nz_kallsyms_lookup(const char *name);
 extern struct proc_dir_entry *nz_proc_root;
 
 static inline bool nz_module_get(void) {

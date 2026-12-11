@@ -7,8 +7,14 @@ neozygisk_kernel-y := neozygisk_kernel_main.o neozygisk_lifecycle.o \
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(CURDIR)
 
-ccflags-y := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-error
+ccflags-y := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-sign-compare
+ccflags-y += -Werror=implicit-function-declaration -Werror=return-type
+ccflags-y += -ffile-prefix-map=$(M)=. -fdebug-prefix-map=$(M)=. -fmacro-prefix-map=$(M)=.
 ccflags-y += -I$(srctree)/fs
+
+ifeq ($(NZ_STEALTH),1)
+ccflags-y += -DNZ_STEALTH=1
+endif
 
 all:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules

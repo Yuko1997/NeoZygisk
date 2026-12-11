@@ -5,8 +5,8 @@
  * One module owns the optional kernel-side features:
  *
  *   lifecycle=1  fork/exec/exit event source for the monitor
- *   path_hide=1  stat-based hiding of the NeoZygisk data directory
- *   mnt_guard=1  copy_mnt_ns mount-namespace normalization and filtering
+ *   path_hide=1  VFS-level hiding of the NeoZygisk data directory
+ *   mnt_guard=1  copy_mnt_ns normalization and mount filtering
  *
  * A feature that fails to initialize is disabled independently.  It must not
  * prevent the other features or the user-space monitor from starting.
@@ -14,28 +14,74 @@
 
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/kprobes.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 
 #include "neozygisk_kernel.h"
+
+typedef unsigned long (*nz_kallsyms_fn)(const char *name);
 
 static bool nz_lifecycle_active;
 static bool nz_path_hide_active;
 static bool nz_mnt_guard_active;
 bool nz_hide_module_enabled;
 
+static nz_kallsyms_fn nz_kallsyms_fn_ptr;
+static bool nz_kallsyms_probed;
+static DEFINE_MUTEX(nz_kallsyms_lock);
+
 struct proc_dir_entry *nz_proc_root;
 
-module_param_named(hide_module, nz_hide_module_enabled, bool, 0644);
+module_param_named(hide_module, nz_hide_module_enabled, bool, 0400);
 MODULE_PARM_DESC(hide_module,
                  "Hide the resident module from module lists, sysfs and dmesg "
                  "until the next cold reboot (default: false)");
 
-static int __init nz_kernel_init(void) {
-    bool any = false;
+static unsigned long nz_resolve_kprobe_once(const char *name) {
+    struct kprobe probe = {
+        .symbol_name = name,
+    };
+    unsigned long address;
     int ret;
 
-    nz_proc_root = proc_mkdir(NZ_PROC_ROOT, NULL);
+    ret = register_kprobe(&probe);
+    if (ret) return 0;
+
+    address = (unsigned long) probe.addr;
+    unregister_kprobe(&probe);
+    return address;
+}
+
+static unsigned long __nocfi nz_call_kallsyms_ptr(nz_kallsyms_fn fn,
+                                                  const char *name) {
+    return fn(name);
+}
+
+unsigned long nz_kallsyms_lookup(const char *name) {
+    nz_kallsyms_fn fn;
+
+    if (!name || !*name) return 0;
+
+    mutex_lock(&nz_kallsyms_lock);
+    if (!nz_kallsyms_probed) {
+        unsigned long addr = nz_resolve_kprobe_once("kallsyms_lookup_name");
+        if (addr) nz_kallsyms_fn_ptr = (nz_kallsyms_fn) addr;
+        nz_kallsyms_probed = true;
+    }
+    fn = nz_kallsyms_fn_ptr;
+    mutex_unlock(&nz_kallsyms_lock);
+
+    if (fn) return nz_call_kallsyms_ptr(fn, name);
+    return 0;
+}
+
+static int __init nz_kernel_init(void) {
+    bool any = false;
+    int ret = -EINVAL;
+
+    nz_proc_root = proc_mkdir_mode(NZ_PROC_ROOT, 0500, NULL);
     if (!nz_proc_root) return -ENOMEM;
 
     if (nz_lifecycle_enabled) {
@@ -77,12 +123,13 @@ static int __init nz_kernel_init(void) {
                   "(lifecycle=%u path_hide=%u mnt_guard=%u)\n",
                   nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
                   nz_mnt_guard_enabled ? 1 : 0);
+        ret = -EINVAL;
         goto err_rollback;
     }
 
     nz_pr_info("neozygisk_kernel: loaded lifecycle=%u path_hide=%u mnt_guard=%u\n",
-               nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
-               nz_mnt_guard_enabled ? 1 : 0);
+               nz_lifecycle_active ? 1 : 0, nz_path_hide_active ? 1 : 0,
+               nz_mnt_guard_active ? 1 : 0);
     if (nz_hide_module_enabled) {
         ret = nz_module_hide_prepare();
         if (ret) {
@@ -93,6 +140,7 @@ static int __init nz_kernel_init(void) {
     return 0;
 
 err_rollback:
+    nz_module_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
     if (nz_lifecycle_active) nz_lifecycle_exit();
@@ -102,7 +150,7 @@ err_rollback:
     nz_mnt_guard_active = false;
     nz_path_hide_active = false;
     nz_lifecycle_active = false;
-    return -EINVAL;
+    return ret ? ret : -EINVAL;
 }
 
 static void __exit nz_kernel_exit(void) {
@@ -111,6 +159,7 @@ static void __exit nz_kernel_exit(void) {
      * directory before a later symbol/patch failure, and that directory must
      * still be removed even though the feature never became active.
      */
+    nz_module_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
     if (nz_lifecycle_active) nz_lifecycle_exit();
@@ -129,7 +178,7 @@ module_exit(nz_kernel_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Saran");
 MODULE_DESCRIPTION("NeoZygisk runtime kernel features");
-MODULE_VERSION("0.2");
+MODULE_VERSION("0.3");
 
 /*
  * The runtime is externally built, but hide_module=1 must not leave the

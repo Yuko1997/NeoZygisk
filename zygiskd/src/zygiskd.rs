@@ -197,6 +197,7 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
     send_startup_info(&modules)?;
 
     let mount_manager = Arc::new(MountNamespaceManager::new());
+    mount_guard::sync_app_profiles();
     let mount_guard_policy = CleanupPolicy::load();
     let mount_guard = mount_guard::evaluate(mount_guard_policy);
     info!("mount guard: {}", mount_guard.summary());
@@ -366,13 +367,19 @@ fn handle_connection(
             let pid = stream.read_u32()? as i32;
             let guard = mount_guard::evaluate(context.mount_guard_policy);
             if guard.takeover {
-                // The namespace was created under the kernel guard, so the userspace
-                // helper would only repeat work the kernel already owns.
-                info!(
-                    "kernel mount guard owns cleanup; skipping userspace clean for pid {}",
-                    pid
-                );
-                stream.write_u8(1)?;
+                let ok = mount_guard::clean_pid(pid);
+                if ok {
+                    info!(
+                        "kernel mount guard cleaned the mount namespace of pid {} in place",
+                        pid
+                    );
+                } else {
+                    warn!(
+                        "kernel mount guard could not clean pid {} in place; keeping setuid fallback",
+                        pid
+                    );
+                }
+                stream.write_u8(if ok { 1 } else { 0 })?;
                 return Ok(());
             }
             // In-place, so the caller keeps its own namespace and every child it forks
@@ -777,6 +784,10 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
     let uid = stream.read_u32()? as i32;
     let flags = compute_process_flags(uid);
+    let exempt = flags.contains(ProcessFlags::PROCESS_IS_MANAGER)
+        || flags.contains(ProcessFlags::PROCESS_GRANTED_ROOT)
+        || !flags.contains(ProcessFlags::PROCESS_ON_DENYLIST);
+    mount_guard::sync_uid_policy(uid, exempt);
     trace!("Flags for UID {}: {:?}", uid, flags);
     stream.write_u32(flags.bits())?;
     Ok(())

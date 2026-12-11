@@ -397,6 +397,13 @@ fn capture(pid: i32, namespace_type: MountNamespace, stream: &mut UnixStream) ->
                 remaining,
             };
         }
+    } else if namespace_type == MountNamespace::Root {
+        // Snapshot the root view into its own mount namespace so a subsequent
+        // in-place clean of zygote64/zygote cannot strip module mounts out from
+        // under App-Profile-exempt apps that re-enter MountNamespace::Root.
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            return Report::error(STAGE_UNSHARE, last_errno());
+        }
     }
 
     let ns_file = match fs::File::open("/proc/self/ns/mnt") {

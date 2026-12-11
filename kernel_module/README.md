@@ -240,6 +240,10 @@ SIGCHLD 回收。
   `/mnt/user/0/emulated`、`/storage/emulated` 等晚到挂载出现后再补归一化，
   避免 vold 晚到存储被 private 切断。
 - 卸载匹配的模块挂载；不修改 SELinux，不改变 root 的显示路径。
+- `respect_app_profile=1` 且检测到 KernelSU 时，内核侧不执行模块挂载卸载，只做传播
+  归一化（`takeover=0`）；用户态 Clean 路径按 App Profile 的
+  `umount_modules`/`allow_su` 决定是否清理。这样既不跨模块调用 KernelSU 的 LKM
+  text，也不会让内核绕过 App Profile。
 
 状态口：
 
@@ -256,6 +260,7 @@ patched=0|1
 normalize=0|1
 takeover=0|1
 unmount_available=0|1
+app_profile=userspace|none
 require_private_root=0|1
 patch_mode=b|ldr|none
 patch_words=1|4|0
@@ -324,6 +329,15 @@ app 视图 `masters={1}`，DuckDetector 的 `Missing master ID` 与跨进程挂�
 - `d_path` 失败、共享挂载、root、locked、候选溢出分别计数；
 - `umount_tree()`/`namespace_unlock()` 只在进程上下文调用，`in_atomic()` 时跳过并
   计入 `skipped_atomic`。
+
+KernelSU App Profile 策略：
+
+- `respect_app_profile=1` 时，guard 通过 `ksu_uid_should_umount`/`ksu_handle_umount`
+  或显式 `root_manager=KSU` 识别 KernelSU。识别到后不再执行内核卸载，状态为
+  `app_profile=userspace`、`takeover=0`。
+- 用户态 Clean 路径本来就在每个 App 上查询 `uid_should_umount`；关闭 App Profile
+  “umount modules” 的 App 不再触发 zygote 全局清理，也不会进入 Clean namespace。
+- `respect_app_profile=0` 可恢复旧的“所有新 namespace 都过滤”行为，仅用于联调。
 
 ### 16 字节 hook 回退（§10）
 

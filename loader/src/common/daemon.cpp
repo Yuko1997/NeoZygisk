@@ -325,6 +325,18 @@ int ConnectCompanion(size_t index) {
     return socket_utils::read_u8(fd) == 1 ? fd.release() : -1;
 }
 
+int ConnectHideSocket() {
+    UniqueFd fd = Connect(1);
+    if (fd == -1) {
+        PLOGE("ConnectHideSocket");
+        return -1;
+    }
+    if (!socket_utils::write_u8(fd, static_cast<uint8_t>(SocketAction::RequestHideSocket))) {
+        return -1;
+    }
+    return socket_utils::read_u8(fd) == 1 ? fd.release() : -1;
+}
+
 int GetModuleDir(size_t index) {
     UniqueFd fd = Connect(1);
     if (fd == -1) {

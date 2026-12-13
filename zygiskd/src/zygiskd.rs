@@ -459,6 +459,9 @@ fn handle_connection(
         DaemonSocketAction::RequestCompanionSocket => {
             start_external_request(action, stream, context)?
         }
+        DaemonSocketAction::RequestHideSocket => {
+            crate::hide_ipc::register_hide_socket(stream, peer_pid)?;
+        }
         DaemonSocketAction::GetProcessFlags if *root_impl::get() == root_impl::RootImpl::Magisk => {
             start_external_request(action, stream, context)?;
         }

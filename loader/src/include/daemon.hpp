@@ -41,6 +41,7 @@ enum class SocketAction {
     ReadModulesBatch,
     GetCapabilities,
     CleanNamespace,
+    RequestHideSocket,
 };
 
 // Private bits in the GetProcessFlags reply, shared with the injector's mount policy.
@@ -99,6 +100,8 @@ bool KernelMountGuardTakeover();
 int UpdateMountNamespace(MountNamespace type);
 
 int ConnectCompanion(size_t index);
+
+int ConnectHideSocket();
 
 int GetModuleDir(size_t index);
 

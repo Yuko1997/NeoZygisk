@@ -64,6 +64,8 @@ pub enum DaemonSocketAction {
     /// Unmount module mounts in the caller-named process's own namespace, without
     /// unsharing it. Used when the zygote cannot unmount a mount itself.
     CleanNamespace,
+    /// Open a root-backed kernel-hiding IPC channel bound to the caller's PID.
+    RequestHideSocket,
 }
 
 bitflags! {

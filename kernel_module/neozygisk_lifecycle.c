@@ -289,6 +289,10 @@ static void nz_on_exec_probe(void *data, struct task_struct *task,
 }
 
 static void nz_on_exit_probe(void *data, struct task_struct *task) {
+    if (task) {
+        nz_vma_hide_on_exit(task);
+        nz_fd_hide_on_exit(task);
+    }
     nz_on_exit(data, task);
 }
 

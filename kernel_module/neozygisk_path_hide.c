@@ -38,6 +38,7 @@
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/stat.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -51,6 +52,22 @@
 #define NZ_HIDE_RETRIES 60
 #define NZ_HIDE_RETRY_INTERVAL HZ
 #define NZ_HIDE_PATH_LEN 256
+#define NZ_HIDE_MAX_EXTRA_PATHS 16
+
+struct nz_extra_path {
+    struct list_head list;
+    struct list_head free_list;
+    struct rcu_head rcu;
+    char path_str[NZ_HIDE_PATH_LEN];
+    struct path path;
+    bool resolved;
+};
+
+static LIST_HEAD(nz_extra_paths);
+static atomic_t nz_extra_count = ATOMIC_INIT(0);
+static LIST_HEAD(nz_extra_free_queue);
+static DEFINE_SPINLOCK(nz_extra_free_lock);
+static struct work_struct nz_extra_free_work;
 
 /*
  * kern_path() is exported in the VFS-internal namespace on this kernel.
@@ -184,15 +201,138 @@ static bool nz_should_rewrite_errno(int ret) {
     return ret == 0 || ret == -EACCES || ret == -EPERM;
 }
 
+static bool nz_inode_matches_path(const struct path *target,
+                                  const struct inode *inode,
+                                  const struct dentry *dentry) {
+    const struct dentry *parent;
+    const struct inode *target_inode;
+
+    if (!target || !target->dentry) return false;
+    target_inode = d_inode(target->dentry);
+    if (target_inode == inode) return true;
+    if (!dentry) return false;
+    parent = READ_ONCE(dentry->d_parent);
+    return parent && parent != dentry && d_inode(parent) == target_inode;
+}
+
+static void nz_extra_free_work_fn(struct work_struct *work) {
+    LIST_HEAD(local);
+    struct nz_extra_path *entry, *tmp;
+    unsigned long flags;
+
+    (void) work;
+
+    spin_lock_irqsave(&nz_extra_free_lock, flags);
+    list_splice_init(&nz_extra_free_queue, &local);
+    spin_unlock_irqrestore(&nz_extra_free_lock, flags);
+
+    list_for_each_entry_safe(entry, tmp, &local, free_list) {
+        list_del(&entry->free_list);
+        if (entry->resolved) path_put(&entry->path);
+        kfree(entry);
+    }
+}
+
+static void nz_extra_path_free_rcu(struct rcu_head *head) {
+    struct nz_extra_path *entry = container_of(head, struct nz_extra_path, rcu);
+    unsigned long flags;
+
+    /* path_put() may sleep via dput()/evict(); defer to process context. */
+    spin_lock_irqsave(&nz_extra_free_lock, flags);
+    list_add_tail(&entry->free_list, &nz_extra_free_queue);
+    spin_unlock_irqrestore(&nz_extra_free_lock, flags);
+
+    schedule_work(&nz_extra_free_work);
+}
+
+static int nz_add_extra_path(const char *raw) {
+    struct nz_extra_path *entry, *cur;
+    size_t len;
+    int ret;
+
+    if (!raw || raw[0] != '/') return -EINVAL;
+    if (strchr(raw, '\n') || strchr(raw, '\r')) return -EINVAL;
+
+    entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+    if (!entry) return -ENOMEM;
+
+    strscpy(entry->path_str, raw, sizeof(entry->path_str));
+    len = strlen(entry->path_str);
+    while (len > 1 && entry->path_str[len - 1] == '/')
+        entry->path_str[--len] = '\0';
+
+    ret = kern_path(entry->path_str, LOOKUP_FOLLOW, &entry->path);
+    if (ret || !entry->path.dentry || !d_inode(entry->path.dentry)) {
+        if (!ret) path_put(&entry->path);
+        kfree(entry);
+        return ret ? ret : -ENOENT;
+    }
+    entry->resolved = true;
+
+    mutex_lock(&nz_target_lock);
+    list_for_each_entry(cur, &nz_extra_paths, list) {
+        if (!strcmp(cur->path_str, entry->path_str)) {
+            mutex_unlock(&nz_target_lock);
+            path_put(&entry->path);
+            kfree(entry);
+            return 0;
+        }
+    }
+    if (atomic_read(&nz_extra_count) >= NZ_HIDE_MAX_EXTRA_PATHS) {
+        mutex_unlock(&nz_target_lock);
+        path_put(&entry->path);
+        kfree(entry);
+        return -ENOSPC;
+    }
+    list_add_tail_rcu(&entry->list, &nz_extra_paths);
+    atomic_inc(&nz_extra_count);
+    mutex_unlock(&nz_target_lock);
+    return 0;
+}
+
+static void nz_del_extra_path(const char *raw) {
+    struct nz_extra_path *cur, *tmp;
+    char norm[NZ_HIDE_PATH_LEN];
+    size_t len;
+
+    if (!raw || raw[0] != '/') return;
+    strscpy(norm, raw, sizeof(norm));
+    len = strlen(norm);
+    while (len > 1 && norm[len - 1] == '/') norm[--len] = '\0';
+
+    mutex_lock(&nz_target_lock);
+    list_for_each_entry_safe(cur, tmp, &nz_extra_paths, list) {
+        if (!strcmp(cur->path_str, norm)) {
+            list_del_rcu(&cur->list);
+            atomic_dec(&nz_extra_count);
+            call_rcu(&cur->rcu, nz_extra_path_free_rcu);
+            break;
+        }
+    }
+    mutex_unlock(&nz_target_lock);
+}
+
+static void nz_clear_extra_paths(void) {
+    struct nz_extra_path *cur, *tmp;
+
+    mutex_lock(&nz_target_lock);
+    list_for_each_entry_safe(cur, tmp, &nz_extra_paths, list) {
+        list_del_rcu(&cur->list);
+        atomic_dec(&nz_extra_count);
+        call_rcu(&cur->rcu, nz_extra_path_free_rcu);
+    }
+    mutex_unlock(&nz_target_lock);
+}
+
 static int nz_stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     const struct path *path = (const struct path *) regs->regs[0];
     struct nz_hide_instance *instance = (struct nz_hide_instance *) ri->data;
     struct path *target;
+    struct nz_extra_path *extra;
     struct dentry *dentry;
-    struct dentry *parent;
     struct inode *inode;
-    struct inode *target_inode;
     bool matched = false;
+    bool hidden_uid;
     uid_t uid;
 
     instance->hide = false;
@@ -204,27 +344,29 @@ static int nz_stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     inode = d_inode(dentry);
     if (!inode) return 1;
 
+    uid = from_kuid_munged(&init_user_ns, current_fsuid());
+    hidden_uid = nz_uid_hidden(uid);
+
     rcu_read_lock();
     target = nz_target_get();
-    if (!target || !target->dentry) {
-        rcu_read_unlock();
-        return 1;
+    if (target && target->dentry) {
+        matched = nz_inode_matches_path(target, inode, dentry);
+        if (d_unhashed(target->dentry)) nz_maybe_schedule_auto_refresh(target);
     }
-    target_inode = d_inode(target->dentry);
-    if (target_inode == inode) {
-        matched = true;
-    } else {
-        parent = READ_ONCE(dentry->d_parent);
-        if (parent && parent != dentry && d_inode(parent) == target_inode)
-            matched = true;
+    if (!matched && hidden_uid && atomic_read(&nz_extra_count) > 0) {
+        list_for_each_entry_rcu(extra, &nz_extra_paths, list) {
+            if (extra->resolved &&
+                nz_inode_matches_path(&extra->path, inode, dentry)) {
+                matched = true;
+                break;
+            }
+        }
     }
-    if (d_unhashed(target->dentry)) nz_maybe_schedule_auto_refresh(target);
     rcu_read_unlock();
 
     if (!matched) return 1;
 
-    uid = from_kuid_munged(&init_user_ns, current_fsuid());
-    if (!nz_uid_hidden(uid)) {
+    if (!hidden_uid) {
         atomic64_inc(&nz_allowed);
         return 1;
     }
@@ -256,7 +398,9 @@ static int nz_perm_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     const struct inode *inode = (const struct inode *) regs->regs[1];
     struct nz_hide_instance *instance = (struct nz_hide_instance *) ri->data;
     struct path *target;
-    bool matched;
+    struct nz_extra_path *extra;
+    bool matched = false;
+    bool hidden_uid;
     uid_t uid;
 
     instance->hide = false;
@@ -264,17 +408,29 @@ static int nz_perm_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     if (!READ_ONCE(nz_path_hide_enabled)) return 1;
     if (!inode) return 1;
 
+    uid = from_kuid_munged(&init_user_ns, current_fsuid());
+    hidden_uid = nz_uid_hidden(uid);
+
     rcu_read_lock();
     target = nz_target_get();
-    matched = target && target->dentry && d_inode(target->dentry) == inode;
-    if (target && d_unhashed(target->dentry))
-        nz_maybe_schedule_auto_refresh(target);
+    if (target && target->dentry) {
+        matched = d_inode(target->dentry) == inode;
+        if (d_unhashed(target->dentry)) nz_maybe_schedule_auto_refresh(target);
+    }
+    if (!matched && hidden_uid && atomic_read(&nz_extra_count) > 0) {
+        list_for_each_entry_rcu(extra, &nz_extra_paths, list) {
+            if (extra->resolved && extra->path.dentry &&
+                d_inode(extra->path.dentry) == inode) {
+                matched = true;
+                break;
+            }
+        }
+    }
     rcu_read_unlock();
 
     if (!matched) return 1;
 
-    uid = from_kuid_munged(&init_user_ns, current_fsuid());
-    if (!nz_uid_hidden(uid)) {
+    if (!hidden_uid) {
         atomic64_inc(&nz_allowed);
         return 1;
     }
@@ -346,6 +502,7 @@ static int nz_proc_show(struct seq_file *m, void *v) {
                atomic64_read(&nz_refresh_failures));
     seq_printf(m, "last_errno=%d\n", atomic_read(&nz_last_errno));
     seq_printf(m, "min_uid=%u\n", READ_ONCE(nz_hide_min_uid));
+    seq_printf(m, "extra_paths=%d\n", atomic_read(&nz_extra_count));
     seq_printf(m, "abi=1\n");
     return 0;
 }
@@ -368,7 +525,7 @@ static int nz_proc_release(struct inode *inode, struct file *file) {
 
 static ssize_t nz_proc_write(struct file *file, const char __user *buf,
                              size_t count, loff_t *ppos) {
-    char command[48];
+    char command[300];
     char *cmd;
     size_t len;
     unsigned int uid_val;
@@ -376,7 +533,7 @@ static ssize_t nz_proc_write(struct file *file, const char __user *buf,
     (void) file;
     (void) ppos;
 
-    if (count >= sizeof(command)) return -EINVAL;
+    if (count == 0 || count >= sizeof(command)) return -EINVAL;
 
     len = count;
     if (copy_from_user(command, buf, len)) return -EFAULT;
@@ -402,6 +559,13 @@ static ssize_t nz_proc_write(struct file *file, const char __user *buf,
     } else if (!strncmp(cmd, "min_uid=", 8)) {
         if (kstrtouint(cmd + 8, 10, &uid_val)) return -EINVAL;
         WRITE_ONCE(nz_hide_min_uid, uid_val);
+    } else if (!strncmp(cmd, "add_path=", 9)) {
+        int ret = nz_add_extra_path(cmd + 9);
+        if (ret) return ret;
+    } else if (!strncmp(cmd, "del_path=", 9)) {
+        nz_del_extra_path(cmd + 9);
+    } else if (!strcmp(cmd, "clear_paths")) {
+        nz_clear_extra_paths();
     } else {
         return -EINVAL;
     }
@@ -428,6 +592,7 @@ int nz_path_hide_init(void) {
         nz_target_path[--len] = '\0';
 
     INIT_DELAYED_WORK(&nz_resolve_work, nz_resolve_work_fn);
+    INIT_WORK(&nz_extra_free_work, nz_extra_free_work_fn);
 
     nz_proc = proc_create("chip_id", 0600, nz_proc_root, &nz_proc_ops);
     if (!nz_proc) {
@@ -493,6 +658,10 @@ void nz_path_hide_exit(void) {
         path_put(target);
         kfree(target);
     }
+
+    nz_clear_extra_paths();
+    rcu_barrier();
+    flush_work(&nz_extra_free_work);
 
     nz_path_hide_active = false;
     nz_pr_info("neozygisk_path_hide: unloaded\n");

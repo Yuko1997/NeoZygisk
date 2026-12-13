@@ -9,6 +9,8 @@
 extern bool nz_lifecycle_enabled;
 extern bool nz_path_hide_enabled;
 extern bool nz_mnt_guard_enabled;
+extern bool nz_vma_hide_enabled;
+extern bool nz_fd_hide_enabled;
 extern bool nz_hide_module_enabled;
 extern bool nz_module_hidden;
 
@@ -56,6 +58,12 @@ int nz_path_hide_init(void);
 void nz_path_hide_exit(void);
 int nz_mnt_guard_init(void);
 void nz_mnt_guard_exit(void);
+int nz_vma_hide_init(void);
+void nz_vma_hide_exit(void);
+void nz_vma_hide_on_exit(struct task_struct *task);
+int nz_fd_hide_init(void);
+void nz_fd_hide_exit(void);
+void nz_fd_hide_on_exit(struct task_struct *task);
 int nz_module_hide_prepare(void);
 void nz_module_hide_exit(void);
 unsigned long nz_kallsyms_lookup(const char *name);

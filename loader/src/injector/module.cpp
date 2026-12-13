@@ -17,10 +17,46 @@
 #include "files.hpp"
 #include "logging.hpp"
 #include "misc.hpp"
+#include "neozygisk_hide.hpp"
 #include "solist.hpp"
 #include "zygisk.hpp"
 
 using namespace std;
+
+namespace {
+
+const NeoZygiskHideApi *GetNeoZygiskHideApi() {
+    static const NeoZygiskHideApi kHideApi{
+        .abi_version = NEOZYGISK_HIDE_API_VERSION,
+        .connect_hide = []() { return zygiskd::ConnectHideSocket(); },
+        .hide_vma_anon = [](int hide_fd, uint64_t start, uint64_t end, const char *label) {
+            return neozygisk::HideVmaAnon(hide_fd, start, end, label);
+        },
+        .hide_vma_remove = [](int hide_fd, uint64_t start, uint64_t end) {
+            return neozygisk::HideVmaRemove(hide_fd, start, end);
+        },
+        .unhide_vma = [](int hide_fd, uint64_t start, uint64_t end) {
+            return neozygisk::UnhideVma(hide_fd, start, end);
+        },
+        .clear_vma = [](int hide_fd) { return neozygisk::ClearVma(hide_fd); },
+        .hide_path = [](int hide_fd, const char *abs_path) {
+            return neozygisk::HidePath(hide_fd, abs_path);
+        },
+        .query_caps = [](int hide_fd) { return neozygisk::QueryCaps(hide_fd); },
+        .hide_fd = [](int hide_fd, int target_fd) {
+            return neozygisk::HideFd(hide_fd, target_fd);
+        },
+        .sanitize_peercred = [](int hide_fd, int target_fd) {
+            return neozygisk::SanitizePeercred(hide_fd, target_fd);
+        },
+        .unhide_fd = [](int hide_fd, int target_fd) {
+            return neozygisk::UnhideFd(hide_fd, target_fd);
+        },
+    };
+    return &kHideApi;
+}
+
+}  // namespace
 
 ZygiskModule::ZygiskModule(int id, void *handle, void *entry)
     : id(id), handle(handle), entry{entry}, api{}, mod{nullptr} {
@@ -44,6 +80,11 @@ bool ZygiskModule::RegisterModuleImpl(ApiTable *api, long *module) {
     if (api_version >= 1) {
         api->v1.hookJniNativeMethods = hookJniNativeMethods;
         api->v1.pltHookRegister = [](auto a, auto b, auto c, auto d) {
+            if (a == nullptr && b != nullptr &&
+                strcmp(b, NEOZYGISK_HIDE_PROBE_SYMBOL) == 0 && d != nullptr) {
+                *d = const_cast<NeoZygiskHideApi *>(GetNeoZygiskHideApi());
+                return;
+            }
             if (g_ctx) g_ctx->plt_hook_register(a, b, c, d);
         };
         api->v1.pltHookExclude = [](auto a, auto b) {
@@ -61,6 +102,11 @@ bool ZygiskModule::RegisterModuleImpl(ApiTable *api, long *module) {
         api->v4.pltHookCommit = []() { return lsplt::CommitHook(g_hook->cached_map_infos); };
         api->v4.pltHookRegister = [](dev_t dev, ino_t inode, const char *symbol, void *fn,
                                      void **backup) {
+            if (dev == 0 && inode == 0 && symbol != nullptr &&
+                strcmp(symbol, NEOZYGISK_HIDE_PROBE_SYMBOL) == 0 && backup != nullptr) {
+                *backup = const_cast<NeoZygiskHideApi *>(GetNeoZygiskHideApi());
+                return;
+            }
             if (dev == 0 || inode == 0 || symbol == nullptr || fn == nullptr) return;
             lsplt::RegisterHook(dev, inode, symbol, fn, backup);
         };

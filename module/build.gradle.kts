@@ -58,10 +58,12 @@ androidComponents.onVariants { variant ->
         from("$projectDir/src") {
             exclude("module.prop", "action.sh", "customize.sh", "post-fs-data.sh", "late-load.sh", "service.sh", "uninstall.sh", "zygisk-ctl.sh")
             exclude("webroot/script.js")
+            filteringCharset = "UTF-8"
             filter<FixCrLfFilter>("eol" to FixCrLfFilter.CrLf.newInstance("lf"))
         }
         from("$projectDir/src") {
             include("webroot/script.js")
+            filteringCharset = "UTF-8"
             val tokens = mapOf(
                 "WORK_DIRECTORY" to "$workDirectory",
                 "MODULE_ID" to "$moduleId",
@@ -71,6 +73,7 @@ androidComponents.onVariants { variant ->
         }
         from("$projectDir/src") {
             include("module.prop")
+            filteringCharset = "UTF-8"
             expand(
                 "moduleId" to moduleId,
                 "moduleName" to moduleName,
@@ -81,6 +84,7 @@ androidComponents.onVariants { variant ->
         }
         from("$projectDir/src") {
             include("action.sh", "customize.sh", "post-fs-data.sh", "late-load.sh", "service.sh", "uninstall.sh", "zygisk-ctl.sh")
+            filteringCharset = "UTF-8"
             val tokens = mapOf(
                 "DEBUG" to if (buildTypeLowered == "debug") "true" else "false",
                 "MIN_APATCH_VERSION" to "$minAPatchVersion",

@@ -74,6 +74,8 @@ kernel_module_loaded() {
     [ -r /proc/soc_info/cpu ] ||
     [ -r /proc/soc_info/cores ] ||
     [ -r /proc/soc_info/chip_id ] ||
+    [ -r /proc/soc_info/mem_info ] ||
+    [ -r /proc/soc_info/io_stat ] ||
     grep -q '^neozygisk_kernel ' /proc/modules 2>/dev/null
 }
 
@@ -81,6 +83,8 @@ lifecycle=$(kernel_setting lifecycle 1)
 path_hide=$(kernel_setting path_hide 1)
 path_hide_min_uid=$(kernel_setting path_hide_min_uid 10000)
 mnt_guard=$(kernel_setting mnt_guard 1)
+vma_hide=$(kernel_setting vma_hide 1)
+fd_hide=$(kernel_setting fd_hide 1)
 hide_module=$(kernel_setting hide_module 0)
 respect_app_profile=$(kernel_setting respect_app_profile 1)
 root_manager=$(kernel_text_setting root_manager auto)
@@ -114,13 +118,14 @@ if [ -z "$root_manager" ]; then
   fi
 fi
 
-if [ "$lifecycle" = "1" ] || [ "$path_hide" = "1" ] || [ "$mnt_guard" = "1" ]; then
+if [ "$lifecycle" = "1" ] || [ "$path_hide" = "1" ] || [ "$mnt_guard" = "1" ] || [ "$vma_hide" = "1" ] || [ "$fd_hide" = "1" ]; then
   if kernel_module_loaded; then
     log -p i -t NeoZygisk "kernel module is already loaded; skipping insmod"
   else
     load_kernel_module neozygisk_kernel "$MODDIR/kernel/neozygisk_kernel.ko" \
       lifecycle="$lifecycle" path_hide="$path_hide" min_uid="$path_hide_min_uid" \
-      mnt_guard="$mnt_guard" hide_module="$hide_module" \
+      mnt_guard="$mnt_guard" vma_hide="$vma_hide" fd_hide="$fd_hide" \
+      hide_module="$hide_module" \
       root_manager="$root_manager" respect_app_profile="$respect_app_profile"
   fi
 else

@@ -26,6 +26,8 @@ typedef unsigned long (*nz_kallsyms_fn)(const char *name);
 static bool nz_lifecycle_active;
 static bool nz_path_hide_active;
 static bool nz_mnt_guard_active;
+static bool nz_vma_hide_active;
+static bool nz_fd_hide_active;
 bool nz_hide_module_enabled;
 
 static nz_kallsyms_fn nz_kallsyms_fn_ptr;
@@ -118,18 +120,44 @@ static int __init nz_kernel_init(void) {
         }
     }
 
+    if (nz_vma_hide_enabled) {
+        ret = nz_vma_hide_init();
+        if (ret) {
+            nz_pr_warn("neozygisk_kernel: vma_hide unavailable: %d\n", ret);
+        } else {
+            nz_vma_hide_active = true;
+            any = true;
+        }
+    } else {
+        nz_pr_info("neozygisk_kernel: vma_hide disabled\n");
+    }
+
+    if (nz_fd_hide_enabled) {
+        ret = nz_fd_hide_init();
+        if (ret) {
+            nz_pr_warn("neozygisk_kernel: fd_hide unavailable: %d\n", ret);
+        } else {
+            nz_fd_hide_active = true;
+            any = true;
+        }
+    } else {
+        nz_pr_info("neozygisk_kernel: fd_hide disabled\n");
+    }
+
     if (!any) {
         nz_pr_err("neozygisk_kernel: no features enabled "
-                  "(lifecycle=%u path_hide=%u mnt_guard=%u)\n",
+                  "(lifecycle=%u path_hide=%u mnt_guard=%u vma_hide=%u fd_hide=%u)\n",
                   nz_lifecycle_enabled ? 1 : 0, nz_path_hide_enabled ? 1 : 0,
-                  nz_mnt_guard_enabled ? 1 : 0);
+                  nz_mnt_guard_enabled ? 1 : 0, nz_vma_hide_enabled ? 1 : 0,
+                  nz_fd_hide_enabled ? 1 : 0);
         ret = -EINVAL;
         goto err_rollback;
     }
 
-    nz_pr_info("neozygisk_kernel: loaded lifecycle=%u path_hide=%u mnt_guard=%u\n",
+    nz_pr_info("neozygisk_kernel: loaded lifecycle=%u path_hide=%u mnt_guard=%u vma_hide=%u fd_hide=%u\n",
                nz_lifecycle_active ? 1 : 0, nz_path_hide_active ? 1 : 0,
-               nz_mnt_guard_active ? 1 : 0);
+               nz_mnt_guard_active ? 1 : 0, nz_vma_hide_active ? 1 : 0,
+               nz_fd_hide_active ? 1 : 0);
     if (nz_hide_module_enabled) {
         ret = nz_module_hide_prepare();
         if (ret) {
@@ -141,12 +169,16 @@ static int __init nz_kernel_init(void) {
 
 err_rollback:
     nz_module_hide_exit();
+    if (nz_fd_hide_active) nz_fd_hide_exit();
+    if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
     if (nz_lifecycle_active) nz_lifecycle_exit();
     proc_remove(nz_proc_root);
     nz_proc_root = NULL;
 
+    nz_fd_hide_active = false;
+    nz_vma_hide_active = false;
     nz_mnt_guard_active = false;
     nz_path_hide_active = false;
     nz_lifecycle_active = false;
@@ -160,12 +192,16 @@ static void __exit nz_kernel_exit(void) {
      * still be removed even though the feature never became active.
      */
     nz_module_hide_exit();
+    if (nz_fd_hide_active) nz_fd_hide_exit();
+    if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
     if (nz_lifecycle_active) nz_lifecycle_exit();
     if (nz_proc_root) proc_remove(nz_proc_root);
     nz_proc_root = NULL;
 
+    nz_fd_hide_active = false;
+    nz_vma_hide_active = false;
     nz_mnt_guard_active = false;
     nz_path_hide_active = false;
     nz_lifecycle_active = false;

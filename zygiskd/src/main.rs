@@ -79,6 +79,7 @@
 mod companion;
 mod constants;
 mod dl;
+mod hide_ipc;
 mod mount;
 mod mount_guard;
 mod root_impl;

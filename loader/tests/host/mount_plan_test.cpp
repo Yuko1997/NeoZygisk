@@ -157,9 +157,24 @@ void test_snapshot_comparison() {
     changed[1].source = "erofs";
     CHECK(!neozygisk::compare_zygote_next_snapshots(before, changed, removal).ok);
 
-    auto survived = unchanged;
-    survived.push_back(before[2]);
-    CHECK(!neozygisk::compare_zygote_next_snapshots(before, survived, removal).ok);
+    const auto survived = unchanged;
+    auto survived_copy = survived;
+    survived_copy.push_back(before[2]);
+    CHECK(!neozygisk::compare_zygote_next_snapshots(before, survived_copy, removal).ok);
+}
+
+void test_self_parent_cycle_terminates() {
+    section("self-parent cycle");
+    const std::vector<mount_info> cyclic = {
+            record(1, 1, "/"),
+            record(2, 3, "/system"),
+            record(3, 2, "/vendor"),
+    };
+    const auto plan = neozygisk::build_zygote_next_mount_plan(cyclic);
+    CHECK_EQ(std::to_string(plan.depth.size()), "3");
+    CHECK(plan.depth[0] >= 1);
+    CHECK(plan.depth[1] >= 1);
+    CHECK(plan.depth[2] >= 1);
 }
 
 }  // namespace
@@ -171,5 +186,6 @@ int main() {
     test_final_propagation();
     test_view_verification();
     test_snapshot_comparison();
+    test_self_parent_cycle_terminates();
     return test_summary("mount_plan_test");
 }

@@ -324,10 +324,20 @@ static int nz_fd_add_rule(pid_t tgid, unsigned int fd) {
     hash_for_each_possible_safe(nz_fd_ht, cur, tmp, hnode,
                                 (u32) resolved_tgid) {
         if (cur->tgid == resolved_tgid && cur->fd == fd) {
-            spin_unlock_irqrestore(&nz_fd_lock, flags);
-            put_pid(tgid_pid);
-            kfree(rule);
-            return 0;
+            bool alive;
+
+            rcu_read_lock();
+            alive = cur->tgid_pid && pid_task(cur->tgid_pid, PIDTYPE_PID) != NULL;
+            rcu_read_unlock();
+
+            if (alive) {
+                spin_unlock_irqrestore(&nz_fd_lock, flags);
+                put_pid(tgid_pid);
+                kfree(rule);
+                return 0;
+            }
+            /* PID was reused before GC reaped the dead entry; retire the stale rule. */
+            nz_fd_retire_rule_locked(cur);
         }
     }
 
@@ -624,7 +634,7 @@ void nz_fd_hide_exit(void) {
     if (!READ_ONCE(nz_fd_active)) return;
 
     WRITE_ONCE(nz_fd_active, false);
-    cancel_delayed_work_sync(&nz_fd_gc_work);
+    smp_mb();
 
     if (nz_fd_probe_active) {
         unregister_kretprobe(&nz_fd_link_probe);
@@ -633,6 +643,9 @@ void nz_fd_hide_exit(void) {
     flush_work(&nz_fd_put_work);
     proc_remove(nz_fd_proc);
     nz_fd_proc = NULL;
+
+    /* Cancel delayed GC only after all probes, tracepoints, and proc writers are gone. */
+    cancel_delayed_work_sync(&nz_fd_gc_work);
 
     nz_fd_clear_all();
     rcu_barrier();

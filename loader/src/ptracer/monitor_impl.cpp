@@ -82,7 +82,9 @@ ProcessProbeResult read_process_start_time(pid_t pid, unsigned long long *start_
     if (bytes <= 0) return classify_probe_failure(pid);
 
     char *cursor = strrchr(buffer, ')');
-    if (cursor == nullptr) return ProcessProbeResult::Error;
+    if (cursor == nullptr || cursor[1] == '\0' || cursor[2] == '\0' || cursor[3] == '\0') {
+        return ProcessProbeResult::Error;
+    }
     cursor += 4;  // Skip ')', the state character, and both separators.
 
     // Fields 4..21 are numeric; field 22 is the process start time.
@@ -993,17 +995,22 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
             continue;
         }
         ssize_t real_size;
+        constexpr size_t kMaxCtlPayload = 64 * 1024;
         // Only these carry a payload; every other command is the bare enum value.
         if (msg_header.cmd == Command::REARM || msg_header.cmd == Command::ZYGOTE_INJECTED ||
             msg_header.cmd == Command::DAEMON_SET_INFO ||
             msg_header.cmd == Command::DAEMON_SET_ERROR_INFO) {
-            if (static_cast<size_t>(nread) < sizeof(CtlMessage)) {
-                LOGE("SocketHandler: incomplete header for command %s (%d), size %zd",
-                     name_of(msg_header.cmd), msg_header.cmd, nread);
+            if (static_cast<size_t>(nread) < sizeof(CtlMessage) || msg_header.length < 0 ||
+                static_cast<size_t>(msg_header.length) > kMaxCtlPayload ||
+                sizeof(CtlMessage) + static_cast<size_t>(msg_header.length) !=
+                        static_cast<size_t>(nread)) {
+                LOGE("SocketHandler: invalid header/length for command %s (%d), length=%d, nread=%zd",
+                     name_of(msg_header.cmd), msg_header.cmd, msg_header.length, nread);
                 recv(sock_fd_, buf_.data(), buf_.size(), 0);
                 continue;
             }
-            real_size = sizeof(CtlMessage) + msg_header.length;
+            real_size = static_cast<ssize_t>(sizeof(CtlMessage) +
+                                             static_cast<size_t>(msg_header.length));
         } else {
             if (static_cast<size_t>(nread) != sizeof(Command)) {
                 LOGE("SocketHandler: invalid size for command %s (%d), size %zd",
@@ -1374,6 +1381,16 @@ AppMonitor::SigChldHandler::adopt_forked_child(pid_t pid) {
         return AdoptResult::Failed;
     }
 
+    // Re-check program after PTRACE_SEIZE: if the child raced through execve() between
+    // get_program() above and PTRACE_SEIZE, PTRACE_EVENT_EXEC will never fire and leaving
+    // it in process_ would block steady-state detach indefinitely.
+    const std::string post_program = get_program(pid);
+    if (!post_program.empty() && post_program != "/system/bin/init" && post_program != "/init" &&
+        post_program.find("stub_zygote") == std::string::npos) {
+        ptrace(PTRACE_DETACH, pid, 0, 0);
+        return AdoptResult::AlreadyGone;
+    }
+
     process_.insert(pid);
     LOGV("kernel lifecycle: seized %d while init is detached", pid);
     return AdoptResult::Adopted;
@@ -1418,8 +1435,22 @@ void AppMonitor::SigChldHandler::handleTracedProcess(int pid, int &status) {
         ptrace(PTRACE_CONT, pid, 0, 0);
         keep_attached = true;
     }
-    // Unexpected state during the pre-exec phase.
-    else {
+    // Unexpected state during the pre-exec phase: forward normal signals and keep
+    // tracking fork events so we don't drop pre-exec stops or detach early.
+    else if (WIFSTOPPED(status)) {
+        const int sig = WSTOPSIG(status);
+        const int event = WPTEVENT(status);
+        if (event == PTRACE_EVENT_FORK) {
+            ptrace(PTRACE_CONT, pid, 0, 0);
+            keep_attached = true;
+        } else if (event == 0 && sig != SIGTRAP && sig != SIGSTOP) {
+            ptrace(PTRACE_CONT, pid, 0, sig);
+            keep_attached = true;
+        } else {
+            LOGW("traced process %d stopped with unexpected status: %s", pid,
+                 parse_status(status).c_str());
+        }
+    } else {
         LOGW("traced process %d stopped with unexpected status: %s", pid,
              parse_status(status).c_str());
     }
@@ -1461,7 +1492,6 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
         if (program.find("stub_zygote") != std::string::npos) {
             LOGI("detected stub zygote at %d, promoting to parent monitor", pid);
             stub_processes_.insert(pid);
-            monitor_.track_steady_pid(pid);
             monitor_.track_kernel_lifecycle_pid(pid);
 
             // Upgrade tracing options to catch when it forks the real zygote.
@@ -1533,7 +1563,6 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
                     handle_native_zygote_failure();
                 }
             }
-            monitor_.track_steady_pid(pid);
             handled = true;
             break;
         }
@@ -1548,16 +1577,56 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
         LOGV("intercepted target zygote %d, halting for injector hand-off", pid);
 
         // Force the process into a standard SIGSTOP state.
-        kill(pid, SIGSTOP);
-        ptrace(PTRACE_CONT, pid, 0, 0);
-        waitpid(pid, &status, __WALL);
+        if (kill(pid, SIGSTOP) == -1) {
+            PLOGE("kill(SIGSTOP) target %d", pid);
+            break;
+        }
+        if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+            PLOGE("ptrace(PTRACE_CONT) target %d before SIGSTOP handover", pid);
+            break;
+        }
+        bool got_sigstop = false;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            pid_t waited = -1;
+            do {
+                waited = waitpid(pid, &status, __WALL);
+            } while (waited == -1 && errno == EINTR);
+            if (waited == -1) {
+                PLOGE("waitpid target %d for SIGSTOP handover", pid);
+                status = 0;
+                break;
+            }
+            if (stopped_with(status, SIGSTOP, 0)) {
+                got_sigstop = true;
+                break;
+            }
+            if (!WIFSTOPPED(status)) {
+                LOGE("target %d exited before SIGSTOP handover: %s", pid,
+                     parse_status(status).c_str());
+                status = 0;
+                break;
+            }
+            const int sig = WSTOPSIG(status);
+            const int fwd_sig = (WPTEVENT(status) == 0 && sig != SIGTRAP) ? sig : 0;
+            if (ptrace(PTRACE_CONT, pid, 0, fwd_sig) == -1) {
+                PLOGE("ptrace(PTRACE_CONT) target %d waiting for SIGSTOP", pid);
+                status = 0;
+                break;
+            }
+        }
 
-        if (stopped_with(status, SIGSTOP, 0)) {
+        if (got_sigstop) {
             LOGV("target %d halted, detaching monitor to allow injector seize", pid);
 
             // Detach, but leave the process frozen (SIGSTOP) for the injector daemon.
             if (ptrace(PTRACE_DETACH, pid, 0, SIGSTOP) == -1) {
                 PLOGE("detach target %d", pid);
+                if (errno != ESRCH) {
+                    ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
+                    kill(pid, SIGCONT);
+                }
+                status = 0;
+                break;
             }
 
             // Fork and execute the external injector daemon.
@@ -1582,6 +1651,11 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
         } else {
             LOGE("target %d failed to enter SIGSTOP, status: %s", pid,
                  parse_status(status).c_str());
+            if (WIFSTOPPED(status)) {
+                ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
+                kill(pid, SIGCONT);
+                status = 0;
+            }
         }
 
     } while (false);

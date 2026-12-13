@@ -29,7 +29,7 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process::{Child, Command},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::mpsc::{self, SyncSender, TrySendError},
     sync::{Arc, Mutex, OnceLock, RwLock},
     thread,
@@ -39,6 +39,7 @@ use std::{
 const REQUEST_WORKERS: usize = 4;
 const REQUEST_QUEUE_SIZE: usize = 128;
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const COMPANION_INIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bits in the `CacheMountNamespace` reply, mirrored by the loader.
 const CACHE_NAMESPACE_CLEAN: u8 = 1;
 const CACHE_NAMESPACE_ROOT: u8 = 2;
@@ -89,6 +90,7 @@ struct AppContext {
     ignore_disable: AtomicBool,
     mount_manager: Arc<MountNamespaceManager>,
     mount_guard_policy: CleanupPolicy,
+    zygote_generation: AtomicU64,
     /// Companions spawned and not yet waited for. A companion is a child of a daemon
     /// that never exits, so one that exits stays a zombie until `reap_companions` runs.
     pending_companions: Mutex<Vec<Child>>,
@@ -206,6 +208,7 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
         ignore_disable: AtomicBool::new(false),
         mount_manager,
         mount_guard_policy,
+        zygote_generation: AtomicU64::new(0),
         pending_companions: Mutex::new(Vec::new()),
     });
     let listener = create_daemon_socket()?;
@@ -327,29 +330,33 @@ fn handle_connection(
             // Keep the platform view for now and publish a clean one once it settles.
             if !clean_by_kernel
                 && clean.as_ref().is_some_and(|value| value.is_err())
-                && context.mount_manager.begin_retry()
             {
-                let manager = Arc::clone(&context.mount_manager);
-                let spawned = thread::Builder::new()
-                    .name("mount-retry".to_owned())
-                    .spawn(move || {
-                        for _ in 0..120 {
-                            std::thread::sleep(Duration::from_millis(500));
-                            if manager
-                                .save_mount_namespace(pid, MountNamespace::Clean)
-                                .is_ok()
-                            {
-                                info!(
-                                    "clean mount namespace published after the platform view settled"
-                                );
-                                break;
+                if let Some(generation) = context.mount_manager.begin_retry() {
+                    let manager = Arc::clone(&context.mount_manager);
+                    let spawned = thread::Builder::new()
+                        .name("mount-retry".to_owned())
+                        .spawn(move || {
+                            for _ in 0..120 {
+                                std::thread::sleep(Duration::from_millis(500));
+                                if !manager.retry_active(generation) {
+                                    break;
+                                }
+                                if manager
+                                    .save_clean_for_generation(pid, generation)
+                                    .is_ok()
+                                {
+                                    info!(
+                                        "clean mount namespace published after the platform view settled"
+                                    );
+                                    break;
+                                }
                             }
-                        }
-                        manager.end_retry();
-                    });
-                if let Err(e) = spawned {
-                    context.mount_manager.end_retry();
-                    warn!("cannot start the mount namespace retry: {}", e);
+                            manager.end_retry(generation);
+                        });
+                    if let Err(e) = spawned {
+                        context.mount_manager.end_retry(generation);
+                        warn!("cannot start the mount namespace retry: {}", e);
+                    }
                 }
             }
             let mut status = 0u8;
@@ -409,11 +416,14 @@ fn handle_connection(
             // when it forks system_server, before any app can ask for one.
             context.mount_manager.invalidate(MountNamespace::Clean);
             context.mount_manager.invalidate(MountNamespace::Root);
-            // Drop the companions first and unconditionally: they served a framework that
-            // no longer exists, and leaving it to the snapshot swap would strand them if
-            // the rescan failed.
+            context.zygote_generation.fetch_add(1, Ordering::AcqRel);
+            // Drop any idle companions immediately without blocking the accept thread on
+            // an in-flight spawn_companion(); in-flight spawns observe the bumped
+            // generation and discard their socket on completion.
             for module in context.modules().iter() {
-                module.companion.lock().unwrap().take();
+                if let Ok(mut companion) = module.companion.try_lock() {
+                    companion.take();
+                }
             }
             // This is the only refresh a zygote restart gets, so a module installed while
             // the system was up would otherwise wait for a full reboot. A bare stop and
@@ -442,7 +452,8 @@ fn handle_connection(
         }
         DaemonSocketAction::GetCapabilities => {
             let mut capabilities = DaemonCapabilities::BATCH_MODULES;
-            if root_impl::supports_local_ksu_flags() {
+            if root_impl::supports_local_ksu_flags() && !mount_guard::is_setuid_policy_sync_enabled()
+            {
                 capabilities |= DaemonCapabilities::LOCAL_KSU_FLAGS;
             }
             let guard = mount_guard::evaluate(context.mount_guard_policy);
@@ -744,9 +755,11 @@ fn create_daemon_socket() -> Result<UnixListener> {
 fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Option<UnixStream>> {
     let (mut daemon_sock, companion_sock) = UnixStream::pair()?;
 
-    // FIXME: A more robust way to get the current executable path is desirable.
-    let self_exe = std::env::args().next().unwrap();
-    let nice_name = self_exe.split('/').last().unwrap_or("zygiskd");
+    let self_exe = std::env::current_exe().context("Cannot resolve current daemon executable")?;
+    let nice_name = self_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zygiskd");
 
     let companion_fd = companion_sock.as_raw_fd();
     let mut command = Command::new(&self_exe);
@@ -765,17 +778,34 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
         });
     }
 
-    let child = command.spawn().context("Failed to spawn companion")?;
-    context.pending_companions.lock().unwrap().push(child);
+    let mut child = command.spawn().context("Failed to spawn companion")?;
     // The companion owns its copy now. Keeping ours would deny the read below the EOF it
     // needs when a companion dies before answering.
     drop(companion_sock);
 
-    daemon_sock.write_string(name)?;
-    daemon_sock.send_fd(lib_fd)?;
+    daemon_sock.set_read_timeout(Some(COMPANION_INIT_TIMEOUT))?;
+    daemon_sock.set_write_timeout(Some(COMPANION_INIT_TIMEOUT))?;
+
+    let init_reply = (|| -> Result<u8> {
+        daemon_sock.write_string(name)?;
+        daemon_sock.send_fd(lib_fd)?;
+        daemon_sock.read_u8()
+    })();
+
+    let reply = match init_reply {
+        Ok(byte) => byte,
+        Err(e) => {
+            let _ = child.kill();
+            context.pending_companions.lock().unwrap().push(child);
+            return Err(e);
+        }
+    };
+    context.pending_companions.lock().unwrap().push(child);
+    daemon_sock.set_read_timeout(None)?;
+    daemon_sock.set_write_timeout(None)?;
 
     // Wait for the companion's response to know if it loaded the module successfully.
-    match daemon_sock.read_u8()? {
+    match reply {
         0 => Ok(None),              // Module has no companion entry point or failed to load.
         1 => Ok(Some(daemon_sock)), // Companion is ready.
         _ => bail!("Invalid response from companion setup"),
@@ -952,10 +982,18 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
 
     // If no companion exists, try to spawn one.
     if companion.is_none() {
+        let spawn_gen = context.zygote_generation.load(Ordering::Acquire);
         match spawn_companion(context, &module.name, module.lib_fd.as_raw_fd()) {
             Ok(Some(sock)) => {
-                trace!("Spawned new companion for `{}`.", module.name);
-                *companion = Some(sock);
+                if context.zygote_generation.load(Ordering::Acquire) != spawn_gen {
+                    info!(
+                        "Dropping companion spawned across ZygoteRestart for `{}`.",
+                        module.name
+                    );
+                } else {
+                    trace!("Spawned new companion for `{}`.", module.name);
+                    *companion = Some(sock);
+                }
             }
             Ok(None) => {
                 warn!(
@@ -1013,6 +1051,7 @@ mod tests {
             ignore_disable: AtomicBool::new(false),
             mount_manager: Arc::new(MountNamespaceManager::new()),
             mount_guard_policy: CleanupPolicy::Auto,
+            zygote_generation: AtomicU64::new(0),
             pending_companions: Mutex::new(Vec::new()),
         }
     }

@@ -20,12 +20,15 @@ namespace {
 using zygiskd::SocketAction;
 constexpr size_t kChunk = socket_utils::kMaxFdsPerMessage;
 
-void require(bool ok) {
+void require_impl(bool ok, const char* expr, int line) {
     if (!ok) {
-        std::fprintf(stderr, "IPC test fixture failed\n");
+        std::fflush(stdout);
+        std::fprintf(stderr, "IPC test fixture failed at line %d (%s), errno=%d (%s)\n",
+                     line, expr, errno, std::strerror(errno));
         std::abort();
     }
 }
+#define require(ok) require_impl((ok), #ok, __LINE__)
 
 size_t count_open_fds() {
     DIR* dir = opendir("/proc/self/fd");
@@ -218,8 +221,12 @@ void test_cache_namespace_status(int listener) {
 void test_kernel_mount_guard_capabilities(int listener) {
     section("kernel mount guard capabilities are visible to the injector");
     std::thread server([&] {
-        auto client = accept_action(listener, SocketAction::GetCapabilities);
-        require(socket_utils::write_u32(client, (1u << 2) | (1u << 3)));
+        // LoadCapabilities(), KernelMountGuardActive(), and KernelMountGuardTakeover()
+        // each issue a GetCapabilities request so zygote sees live guard state changes.
+        for (int i = 0; i < 3; ++i) {
+            auto client = accept_action(listener, SocketAction::GetCapabilities);
+            require(socket_utils::write_u32(client, (1u << 2) | (1u << 3)));
+        }
     });
     zygiskd::LoadCapabilities();
     CHECK(zygiskd::KernelMountGuardActive());

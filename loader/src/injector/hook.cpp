@@ -101,7 +101,9 @@ DCL_HOOK_FUNC(static char *, strdup, const char *str) {
 }
 
 // Skip actual fork and return cached result if applicable
-DCL_HOOK_FUNC(int, fork) { return (g_ctx && g_ctx->pid >= 0) ? g_ctx->pid : old_fork(); }
+DCL_HOOK_FUNC(int, fork) {
+    return (g_ctx && (g_ctx->pid >= 0 || g_ctx->fork_failed)) ? g_ctx->pid : old_fork();
+}
 
 // Unmount stuffs in the process's private mount namespace
 DCL_HOOK_FUNC(static int, unshare, int flags) {
@@ -125,7 +127,7 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
     }
 
     int res = old_unshare(flags);
-    errno = 0;  // Restore errno back to 0
+    if (res == 0) errno = 0;  // Only clear errno on success; preserve failure errno.
     return res;
 }
 
@@ -157,26 +159,28 @@ DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *defau
 DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) {
     int res = old_pthread_attr_setstacksize((pthread_attr_t *) target, size);
 
-    if (g_hook->should_unmap && gettid() == getpid()) {
+    if (g_hook != nullptr && g_hook->should_unmap && gettid() == getpid()) {
         // Only perform unloading on the main thread
+        HookContext *hook = g_hook;
+        hook->restore_plt_hook();
+        if (hook->should_unmap) {
+            void *start_addr = hook->start_addr;
+            size_t block_size = hook->block_size;
 
-        g_hook->restore_plt_hook();
-        if (g_hook->should_unmap) {
-            void *start_addr = g_hook->start_addr;
-            size_t block_size = g_hook->block_size;
-
-            if (g_hook->should_spoof_maps) {
+            if (hook->should_spoof_maps) {
                 spoof_virtual_maps("zygisk-module", true);
             }
 
-            delete g_hook;
+            g_hook = nullptr;
+            delete hook;
             // Because both `pthread_attr_setstacksize` and `munmap` have the same function
             // signature, we can use `musttail` to let the compiler reuse our stack frame and thus
             // `munmap` will directly return to the caller of `pthread_attr_setstacksize`.
             LOGV("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
             [[clang::musttail]] return munmap(start_addr, block_size);
         }
-        delete g_hook;
+        g_hook = nullptr;
+        delete hook;
     }
 
     return res;
@@ -215,6 +219,13 @@ ZygiskContext::~ZygiskContext() {
     // Set this to nullptr to prevent leaking local variable.
     // This also disables most plt hooked functions.
     g_ctx = nullptr;
+
+    for (auto &reg : register_info) {
+        regfree(&reg.regex);
+    }
+    for (auto &ign : ignore_info) {
+        regfree(&ign.regex);
+    }
 
     if (!is_child()) return;
 
@@ -360,12 +371,20 @@ void HookContext::hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods meth
             continue;
         }
         auto method = util::jni::ToReflectedMethod(env, clazz, method_id, is_static);
+        if (method == nullptr) {
+            native_method.fnPtr = nullptr;
+            continue;
+        }
         auto modifier = util::jni::CallIntMethod(env, method, member_getModifiers);
         if ((modifier & MODIFIER_NATIVE) == 0) {
             native_method.fnPtr = nullptr;
             continue;
         }
         auto artMethod = util::art::ArtMethod::FromReflectedMethod(env, method);
+        if (artMethod == nullptr) {
+            native_method.fnPtr = nullptr;
+            continue;
+        }
         hooks.push_back(native_method);
         auto original_method = artMethod->GetData();
         LOGV("replaced %s!%s @%p", clz, native_method.name, original_method);
@@ -471,5 +490,25 @@ void hook_entry(void *start_addr, size_t block_size) {
 }
 
 void hookJniNativeMethods(JNIEnv *env, const char *clz, JNINativeMethod *methods, int numMethods) {
-    g_hook->hook_jni_methods(env, clz, {methods, (size_t) numMethods});
+    if (g_hook != nullptr) {
+        g_hook->hook_jni_methods(env, clz, {methods, (size_t) numMethods});
+        return;
+    }
+    // Late-injected system_server runs without HookContext (no zygote hooks).
+    HookContext temp_hook(nullptr, 0);
+    auto classMember = util::jni::FindClass(env, "java/lang/reflect/Member");
+    if (classMember != nullptr)
+        temp_hook.member_getModifiers = util::jni::GetMethodID(env, classMember, "getModifiers", "()I");
+    auto classModifier = util::jni::FindClass(env, "java/lang/reflect/Modifier");
+    if (classModifier != nullptr) {
+        auto fieldId = util::jni::GetStaticFieldID(env, classModifier, "NATIVE", "I");
+        if (fieldId != nullptr)
+            temp_hook.MODIFIER_NATIVE = util::jni::GetStaticIntField(env, classModifier, fieldId);
+    }
+    if (temp_hook.member_getModifiers == nullptr || temp_hook.MODIFIER_NATIVE == 0) return;
+    if (!util::art::ArtMethod::Init(env)) {
+        LOGE("failed to init ArtMethod");
+        return;
+    }
+    temp_hook.hook_jni_methods(env, clz, {methods, (size_t) numMethods});
 }

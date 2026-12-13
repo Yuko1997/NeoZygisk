@@ -138,27 +138,42 @@ bool PingHeartbeat() {
     return socket_utils::write_u8(fd, (uint8_t) SocketAction::PingHeartbeat);
 }
 
-void LoadCapabilities() {
-    // Start from an unproven state. A failed negotiation must never preserve an
-    // earlier kernel-guard bit: the module may have been unloaded between calls.
-    daemon_capabilities.store(0, std::memory_order_relaxed);
-
-    // Capability negotiation is optional during injection, including under backlog pressure.
-    UniqueFd fd = connect_daemon(1, SOCK_NONBLOCK);
-    if (fd < 0 || fcntl(fd, F_SETFL, 0) < 0) return;
+static bool query_capabilities(uint32_t &out_caps) {
+    // Use a blocking connect with bounded I/O timeouts (not SOCK_NONBLOCK, which can
+    // fail with EINPROGRESS under listen backlog).
+    UniqueFd fd = connect_daemon(1, 0);
+    if (fd < 0) return false;
     const timeval timeout{.tv_sec = 1, .tv_usec = 0};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) return;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+        return false;
+    }
     const auto action = static_cast<uint8_t>(SocketAction::GetCapabilities);
-    if (send(fd, &action, sizeof(action), MSG_NOSIGNAL) != sizeof(action)) return;
+    if (send(fd, &action, sizeof(action), MSG_NOSIGNAL) != sizeof(action)) return false;
 
-    // An old daemon closes the connection. Only a complete reply can enable a fast path.
-    uint32_t capabilities;
+    uint32_t capabilities = 0;
     ssize_t received;
     do {
         received = recv(fd, &capabilities, sizeof(capabilities), MSG_WAITALL);
     } while (received < 0 && errno == EINTR);
     if (received == static_cast<ssize_t>(sizeof(capabilities))) {
+        out_caps = capabilities;
+        return true;
+    }
+    return false;
+}
+
+void LoadCapabilities() {
+    uint32_t capabilities = 0;
+    if (query_capabilities(capabilities)) {
         daemon_capabilities.store(capabilities, std::memory_order_relaxed);
+    } else if (geteuid() == 0) {
+        // Only clear kernel-guard bits on a failed negotiation; preserve non-kernel
+        // capability bits like BATCH_MODULES / LOCAL_KSU_FLAGS across transient failures.
+        constexpr uint32_t kGuardMask =
+            kCapabilityKernelMntGuard | kCapabilityKernelMntGuardTakeover;
+        const uint32_t prev = daemon_capabilities.load(std::memory_order_relaxed);
+        daemon_capabilities.store(prev & ~kGuardMask, std::memory_order_relaxed);
     }
 }
 

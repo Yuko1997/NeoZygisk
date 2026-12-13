@@ -265,6 +265,8 @@ struct ZygiskContext {
     pid_t pid;
     uint32_t flags;
     uint32_t info_flags;
+    bool fork_failed = false;
+    bool had_pre_unload = false;
     std::vector<bool> allowed_fds;
     std::vector<int> exempted_fds;
 
@@ -299,7 +301,7 @@ struct ZygiskContext {
     void sanitize_fds();
     bool exempt_fd(int fd);
     bool can_exempt_fd() const;
-    bool is_child() const { return pid <= 0; }
+    bool is_child() const { return !fork_failed && pid <= 0; }
 
     // Compatibility shim
     void plt_hook_register(const char *regex, const char *symbol, void *fn, void **backup);

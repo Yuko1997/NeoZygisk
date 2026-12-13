@@ -9,4 +9,4 @@ rmmod neozygisk_kernel 2>/dev/null
 rmmod neozygisk_path_hide 2>/dev/null
 rmmod neozygisk_lifecycle 2>/dev/null
 
-rm -rf $TMP_PATH
+rm -rf "$TMP_PATH"

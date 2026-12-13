@@ -49,6 +49,10 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     auto map = MapInfo::Scan(std::to_string(pid));
     auto local_map = MapInfo::Scan();
     auto libc_return_addr = find_module_return_addr(map, "libc.so");
+    if (libc_return_addr == nullptr) {
+        LOGE("could not find return address in libc.so for pid %d", pid);
+        return false;
+    }
 
     // Remotely call dlopen(lib_path, RTLD_NOW)
     LOGV("executing remote call to dlopen(\"%s\")", lib_path);
@@ -59,6 +63,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     }
     std::vector<long> args;
     auto remote_lib_path = push_string(pid, regs, lib_path);
+    if (remote_lib_path == 0) return false;
     args.push_back((long) remote_lib_path);
     args.push_back((long) RTLD_NOW);
     auto remote_handle =
@@ -120,6 +125,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     }
     args.clear();
     auto remote_entry_str = push_string(pid, regs, "entry");
+    if (remote_entry_str == 0) return false;
     args.push_back(remote_handle);
     args.push_back((long) remote_entry_str);
     auto injector_entry =
@@ -166,6 +172,7 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     args.push_back((uintptr_t) start_addr);
     args.push_back(block_size);
     auto remote_tmp_path = push_string(pid, regs, zygiskd::GetTmpPath().c_str());
+    if (remote_tmp_path == 0) return false;
     args.push_back((long) remote_tmp_path);
     args.push_back(mode);
     // `ok` tells a clean return from a crash inside entry(). A crash there has already
@@ -237,8 +244,12 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     LOGV("reading kernel argument block from stack pointer: 0x%lx", (unsigned long) regs.REG_SP);
     auto sp = static_cast<uintptr_t>(regs.REG_SP);
 
-    int argc;
-    read_proc(pid, sp, &argc, sizeof(argc));
+    int argc = 0;
+    if (read_proc(pid, sp, &argc, sizeof(argc)) != static_cast<ssize_t>(sizeof(argc)) ||
+        argc < 0) {
+        LOGE("failed to read argc from stack for pid %d", pid);
+        return false;
+    }
 
     auto argv = reinterpret_cast<char **>(sp + sizeof(uintptr_t));
     auto envp = argv + argc + 1;
@@ -246,13 +257,20 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     // Iterate past the environment variables to find the start of the auxiliary vector.
     // The end of envp is marked by a null pointer.
     auto p = envp;
-    while (true) {
-        uintptr_t val;
-        read_proc(pid, (uintptr_t) p, &val, sizeof(val));
+    for (int i = 0; i < 4096; ++i) {
+        uintptr_t val = 0;
+        if (read_proc(pid, (uintptr_t) p, &val, sizeof(val)) != static_cast<ssize_t>(sizeof(val))) {
+            LOGE("failed to read envp pointer for pid %d", pid);
+            return false;
+        }
         if (val != 0) {
             p++;
         } else {
             break;
+        }
+        if (i == 4095) {
+            LOGE("envp scan exceeded limit for pid %d", pid);
+            return false;
         }
     }
     p++;  // Skip the final null pointer to get to auxv.
@@ -264,9 +282,12 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     uintptr_t entry_addr = 0;
     uintptr_t addr_of_entry_addr = 0;
     auto v = auxv;
-    while (true) {
-        ElfW(auxv_t) buf;
-        read_proc(pid, (uintptr_t) v, &buf, sizeof(buf));
+    for (int i = 0; i < 4096; ++i) {
+        ElfW(auxv_t) buf{};
+        if (read_proc(pid, (uintptr_t) v, &buf, sizeof(buf)) != static_cast<ssize_t>(sizeof(buf))) {
+            LOGE("failed to read auxv entry for pid %d", pid);
+            return false;
+        }
         if (buf.a_type == AT_NULL) {
             break;  // End of auxiliary vector.
         }
@@ -296,24 +317,25 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
         return false;
     }
 
+    auto restore_auxv_entry = [&]() {
+        if (!write_proc(pid, addr_of_entry_addr, &entry_addr, sizeof(entry_addr))) {
+            LOGE("failed to restore AT_ENTRY for pid %d", pid);
+        }
+    };
+
     int status;
 
     while (true) {
         // Resume execution. We pass 0 to signal to suppress any pending SIGSTOPs.
         if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
             PLOGE("ptrace(PTRACE_CONT) failed");
+            restore_auxv_entry();
             return false;
         }
 
         wait_for_trace(pid, &status, __WALL);
 
-        // 1. Handle Process Death
-        if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            LOGE("process died unexpectedly: %s", parse_status(status).c_str());
-            return false;
-        }
-
-        // 2. Handle Stops
+        // Handle Stops
         if (WIFSTOPPED(status)) {
             int sig = WSTOPSIG(status);
 
@@ -326,6 +348,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
             } else {
                 // ERROR: Unexpected signal (e.g., SIGILL, SIGBUS). Abort.
                 LOGE("process stopped for unexpected signal %s (%d)", sigabbrev_np(sig), sig);
+                restore_auxv_entry();
                 return false;
             }
         }
@@ -334,12 +357,14 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     // Verify we are truly at the trap
     if (!get_regs(pid, regs)) {
         LOGE("failed to get registers after SIGSEGV for pid %d", pid);
+        restore_auxv_entry();
         return false;
     }
     // Sanity check: ensure we stopped at our invalid address.
     if (static_cast<uintptr_t>(regs.REG_IP & ~1) != (break_addr & ~1)) {
         LOGE("process stopped at unexpected address 0x%lx, expected ~0x%" PRIxPTR, regs.REG_IP,
              break_addr);
+        restore_auxv_entry();
         return false;
     }
 
@@ -356,14 +381,15 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     // It is vital we keep the original PSTATE intact in the backup, so
     // the original executable can securely validate its own BTI pad upon final resume.
     memcpy(&backup, &regs, sizeof(regs));
+    backup.REG_IP = (long) entry_addr;
 
     if (!execute_remote_injection(pid, regs, lib_path, mode, hooked)) {
+        set_regs(pid, backup);
         return false;
     }
 
     // --- Step 5: Restore State ---
     // Set the instruction pointer back to the original entry address and restore all registers.
-    backup.REG_IP = (long) entry_addr;
     LOGI("injection complete, restoring registers before resuming normal execution");
     if (!set_regs(pid, backup)) {
         LOGE("failed to restore original registers for pid %d", pid);
@@ -426,7 +452,11 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 // Common wait routine to avoid repetition.
 // Returns false if wait failed or process died unexpectedly.
 static bool wait_for_process(int pid, int *status) {
-    if (waitpid(pid, status, __WALL) < 0) {
+    pid_t waited = -1;
+    do {
+        waited = waitpid(pid, status, __WALL);
+    } while (waited == -1 && errno == EINTR);
+    if (waited < 0) {
         PLOGE("waitpid on pid %d", pid);
         return false;
     }
@@ -550,7 +580,8 @@ static bool detach_with_gki_workaround(int pid, int detach_signal) {
 
 // --- Strategy 1: PTRACE_SEIZE (Preferred) ---
 
-static bool trace_with_seize(int pid, TraceMode mode, bool *hooked) {
+static bool trace_with_seize(int pid, TraceMode mode, bool *hooked, bool *seize_eio) {
+    if (seize_eio != nullptr) *seize_eio = false;
     LOGV("trying PTRACE_SEIZE on pid %d", pid);
 
     bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER;
@@ -558,7 +589,7 @@ static bool trace_with_seize(int pid, TraceMode mode, bool *hooked) {
     int options = process_started ? 0 : PTRACE_O_EXITKILL;
     // PTRACE_O_EXITKILL ensures target dies if we crash, preventing a zombie state.
     if (ptrace(PTRACE_SEIZE, pid, 0, options) == -1) {
-        // We do not return false here immediately; we let the caller handle errno.
+        if (seize_eio != nullptr) *seize_eio = (errno == EIO);
         return false;
     }
 
@@ -579,7 +610,9 @@ static bool trace_with_seize(int pid, TraceMode mode, bool *hooked) {
     return false;
 
     // Wait for the initial Seize stop
-    if (!wait_for_process(pid, &status)) return false;
+    if (!wait_for_process(pid, &status)) {
+        BAIL_AND_DETACH
+    }
 
     // Determine the expected stop signal.
     // Spawn flow (already SIGSTOPped): SIGSTOP + PTRACE_EVENT_STOP
@@ -623,14 +656,18 @@ static bool trace_with_seize(int pid, TraceMode mode, bool *hooked) {
                 PLOGE("ptrace(PTRACE_CONT) failed");
                 BAIL_AND_DETACH
             }
-            if (!wait_for_process(pid, &status)) return false;
+            if (!wait_for_process(pid, &status)) {
+                BAIL_AND_DETACH
+            }
 
             // 4. Expect SIGTRAP (caused by the signal interruption in Seize mode)
             if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP)) {
                 if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
                     BAIL_AND_DETACH
                 }
-                if (!wait_for_process(pid, &status)) return false;
+                if (!wait_for_process(pid, &status)) {
+                    BAIL_AND_DETACH
+                }
 
                 // 5. Expect the actual SIGCONT delivery
                 if (STOPPED_WITH(SIGCONT, 0)) {
@@ -666,16 +703,28 @@ static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
         return false;
     }
 
-    int status;
-    if (!wait_for_process(pid, &status)) {
-        // If wait fails, we must try to detach or the process hangs forever
-        ptrace(PTRACE_DETACH, pid, 0, 0);
-        return false;
+    int status = 0;
+    bool got_sigstop = false;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        if (!wait_for_process(pid, &status)) {
+            // If wait fails, we must try to detach or the process hangs forever
+            ptrace(PTRACE_DETACH, pid, 0, 0);
+            return false;
+        }
+        if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
+            got_sigstop = true;
+            break;
+        }
+        if (!WIFSTOPPED(status)) break;
+        const int sig = WSTOPSIG(status);
+        if (ptrace(PTRACE_CONT, pid, 0, sig) == -1) {
+            break;
+        }
     }
 
     // Classic ATTACH results in a STOPPED status with SIGSTOP.
     // It does NOT use PTRACE_EVENT_STOP in the status bits usually.
-    if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
+    if (got_sigstop) {
         int options = mode == TraceMode::SPAWN ? PTRACE_O_EXITKILL : 0;
         if (options != 0) {
             // Set EXITKILL for parity with SEIZE
@@ -717,15 +766,16 @@ bool trace_target(int pid, TraceMode mode, bool *hooked) {
     if (hooked != nullptr) *hooked = false;
 
     // 1. Try SEIZE (Modern, robust handling of group stops)
-    if (trace_with_seize(pid, mode, hooked)) {
+    bool seize_eio = false;
+    if (trace_with_seize(pid, mode, hooked, &seize_eio)) {
         LOGI("injected pid %d and detached, via PTRACE_SEIZE", pid);
         return true;
     }
 
     // 2. Check for fallback condition
-    // PTRACE_SEIZE returns EIO if the process state prohibits seizing,
-    // or sometimes if security modules interfere.
-    if (errno == EIO) {
+    // Only fall back to PTRACE_ATTACH if PTRACE_SEIZE itself failed with EIO (never after
+    // PTRACE_SEIZE already attached and partially modified the target).
+    if (seize_eio) {
         LOGW("PTRACE_SEIZE failed with EIO, attempting fallback to PTRACE_ATTACH");
 
         if (trace_with_attach(pid, mode, hooked)) {
@@ -733,8 +783,6 @@ bool trace_target(int pid, TraceMode mode, bool *hooked) {
             return true;
         }
     } else {
-        // If it wasn't EIO (e.g., EPERM, ESRCH), Attach will likely fail too,
-        // or the error is fatal.
         PLOGE("PTRACE_SEIZE on pid %d", pid);
     }
 

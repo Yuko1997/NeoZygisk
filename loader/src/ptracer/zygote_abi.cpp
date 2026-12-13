@@ -225,12 +225,22 @@ bool ZygoteAbiManager::handle_injector_exit_if_match(int pid, int process_status
 
 void ZygoteAbiManager::expire_async_injectors(long long now_ms) {
     for (auto &[pid, injector] : async_injectors_) {
-        if (injector.timed_out || now_ms < injector.deadline_ms) continue;
-        injector.timed_out = true;
-        LOGW("rearm: injector %d for pid %d exceeded %lldms; terminating it", pid,
-             injector.target, kInjectorTimeoutMs);
-        if (kill(pid, SIGTERM) == -1 && errno != ESRCH) {
-            PLOGE("terminate timed-out injector %d", pid);
+        if (now_ms < injector.deadline_ms) continue;
+        if (!injector.timed_out) {
+            injector.timed_out = true;
+            injector.deadline_ms = now_ms + 2000;
+            LOGW("rearm: injector %d for pid %d exceeded %lldms; sending SIGTERM", pid,
+                 injector.target, kInjectorTimeoutMs);
+            if (kill(pid, SIGTERM) == -1 && errno != ESRCH) {
+                PLOGE("terminate timed-out injector %d", pid);
+            }
+        } else {
+            LOGE("rearm: timed-out injector %d for pid %d ignored SIGTERM; escalating to SIGKILL",
+                 pid, injector.target);
+            if (kill(pid, SIGKILL) == -1 && errno != ESRCH) {
+                PLOGE("kill timed-out injector %d", pid);
+            }
+            injector.deadline_ms = now_ms + 2000;
         }
     }
 }
@@ -251,6 +261,13 @@ bool ZygoteAbiManager::start_pending_system_server() {
     if (has_async_injector_for(pending_system_server_)) return true;
     if (get_comm(pending_system_server_) != "system_server") {
         LOGI("rearm: pending system_server %d is gone", pending_system_server_);
+        pending_system_server_ = -1;
+        pending_system_server_ignore_disable_ = false;
+        return true;
+    }
+    if (has_library_mapped(pending_system_server_, "libzygisk.so")) {
+        LOGW("rearm: system_server (pid %d) already carries our library; skipping retry",
+             pending_system_server_);
         pending_system_server_ = -1;
         pending_system_server_ignore_disable_ = false;
         return true;
@@ -413,7 +430,16 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
         pending_system_server_ignore_disable_ = ignore_disable;
         LOGI("rearm: deferring system_server (pid %d) until zygote injection completes",
              system_server_pid);
-    } else if (pending_system_server_ == system_server_pid || hooked_any) {
+    } else if (pending_system_server_ == system_server_pid) {
+        pending_system_server_ignore_disable_ = ignore_disable;
+        if (!start_pending_system_server()) {
+            pending_system_server_ = system_server_pid;
+            pending_system_server_ignore_disable_ = ignore_disable;
+            monitor_.notify_injection_failed();
+        }
+    } else if (hooked_any) {
+        pending_system_server_ = system_server_pid;
+        pending_system_server_ignore_disable_ = ignore_disable;
         if (!start_pending_system_server()) {
             pending_system_server_ = system_server_pid;
             pending_system_server_ignore_disable_ = ignore_disable;

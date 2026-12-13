@@ -9,9 +9,9 @@
 
 use crate::dl;
 use std::ffi::CString;
-use crate::utils::{UnixStreamExt, is_socket_alive};
+use crate::utils::{UnixStreamExt, wait_socket_readable};
 use anyhow::{Context, Result};
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
 use passfd::FdPassingExt;
 use rustix::fs::fstat;
 use std::ffi::c_void;
@@ -67,7 +67,7 @@ fn run_companion(fd: i32) -> Result<()> {
     // 3. Main loop: wait for requests from the module code injected in apps.
     loop {
         // Block until the daemon socket is readable or closed.
-        if !is_socket_alive(&stream) {
+        if !wait_socket_readable(&stream) {
             info!(
                 "Daemon socket closed, terminating companion for `{}`.",
                 name
@@ -82,11 +82,16 @@ fn run_companion(fd: i32) -> Result<()> {
             name, client_fd
         );
 
-        // Let the client know we've received the request.
+        // Let the client know we've received the request; ignore a single client's
+        // premature disconnect so it cannot tear down the shared companion process.
         let mut client_stream = unsafe { UnixStream::from_raw_fd(client_fd) };
-        client_stream
-            .write_u8(1)
-            .context("Failed to write ack to client")?;
+        if let Err(e) = client_stream.write_u8(1) {
+            warn!(
+                "Failed to write ack to client for module `{}`: {}",
+                name, e
+            );
+            continue;
+        }
 
         // Spawn a new thread to handle this client.
         thread::spawn(move || {

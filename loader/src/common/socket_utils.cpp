@@ -123,11 +123,14 @@ size_t read_usize(int fd) { return read_exact_or<size_t>(fd, 0); }
 bool write_usize(int fd, size_t val) { return write_exact<size_t>(fd, val); }
 
 std::string read_string(int fd) {
-    auto len = read_usize(fd);
-    char* buf = new char[len + 1];
-    buf[len] = '\0';
-    xread(fd, buf, len);
-    return buf;
+    constexpr size_t kMaxSocketString = 1024 * 1024;
+    const auto len = read_usize(fd);
+    if (len == 0 || len > kMaxSocketString) return {};
+    std::string out(len, '\0');
+    if (xread(fd, out.data(), len) != static_cast<ssize_t>(len)) {
+        return {};
+    }
+    return out;
 }
 
 bool write_u8(int fd, uint8_t val) { return write_exact<uint8_t>(fd, val); }

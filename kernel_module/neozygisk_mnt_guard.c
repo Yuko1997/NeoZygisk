@@ -1708,7 +1708,11 @@ static int nz_clean_pid_ns(pid_t pid) {
     int ret;
 
     if (pid <= 1) return -EINVAL;
-    if (!nz_syms.umount_tree || !nz_syms.namespace_unlock) return -EOPNOTSUPP;
+    if (!nz_syms.umount_tree || !nz_syms.namespace_unlock ||
+        !nz_syms.put_mnt_ns || !nz_syms.namespace_sem ||
+        !nz_syms.mount_lock || !nz_syms.change_mnt_propagation) {
+        return -EOPNOTSUPP;
+    }
 
     rcu_read_lock();
     task = pid_task(find_vpid(pid), PIDTYPE_PID);
@@ -2154,6 +2158,7 @@ int nz_mnt_guard_init(void) {
     if (ret) {
         nz_state_error = true;
         nz_pr_err("neozygisk_mnt_guard: symbol resolution failed: %d\n", ret);
+        nz_mnt_guard_exit();
         return ret;
     }
 
@@ -2161,6 +2166,7 @@ int nz_mnt_guard_init(void) {
     if (ret) {
         nz_state_error = true;
         nz_pr_err("neozygisk_mnt_guard: copy_mnt_ns patch failed: %d\n", ret);
+        nz_mnt_guard_exit();
         return ret;
     }
 
@@ -2209,8 +2215,7 @@ void nz_mnt_guard_exit(void) {
                       "refusing to unload, reboot required\n",
                       ret);
             for (;;) {
-                set_current_state(TASK_INTERRUPTIBLE);
-                schedule_timeout(HZ * 60);
+                msleep(1000);
             }
         }
         nz_patched = false;
@@ -2231,8 +2236,7 @@ void nz_mnt_guard_exit(void) {
             nz_pr_err("neozygisk_mnt_guard: in-flight calls remain; "
                       "refusing to unload, reboot required\n");
             for (;;) {
-                set_current_state(TASK_INTERRUPTIBLE);
-                schedule_timeout(HZ * 60);
+                msleep(1000);
             }
         }
 

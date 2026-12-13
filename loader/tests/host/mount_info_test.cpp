@@ -121,6 +121,18 @@ void test_self_scan_is_clean() {
     }
 }
 
+void test_unescapes_octal_fields() {
+    section("octal unescape");
+    const char *escaped =
+            "27 1 254:5 /my\\040root /mnt/my\\040dir\\134sub ro - tmpfs /dev/my\\040src rw\n";
+    const auto scan = parse_mount_info_text(escaped);
+    CHECK(scan.clean());
+    CHECK_EQ(std::to_string(scan.records.size()), "1");
+    CHECK_EQ(scan.records[0].root, "/my root");
+    CHECK_EQ(scan.records[0].target, "/mnt/my dir\\sub");
+    CHECK_EQ(scan.records[0].source, "/dev/my src");
+}
+
 }  // namespace
 
 int main() {
@@ -131,5 +143,6 @@ int main() {
     test_malformed_fields_are_rejected();
     test_unreadable_process_is_not_clean();
     test_self_scan_is_clean();
+    test_unescapes_octal_fields();
     return test_summary("mount_info_test");
 }

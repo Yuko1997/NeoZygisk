@@ -26,9 +26,9 @@ use std::fs;
 use std::io::{Error, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -274,6 +274,7 @@ pub fn run_helper(args: &[String]) -> i32 {
             report.attempted,
             report.remaining
         );
+        let _ = stream.write_all(&report.encode());
         return 1;
     }
     0
@@ -401,8 +402,19 @@ fn capture(pid: i32, namespace_type: MountNamespace, stream: &mut UnixStream) ->
         // Snapshot the root view into its own mount namespace so a subsequent
         // in-place clean of zygote64/zygote cannot strip module mounts out from
         // under App-Profile-exempt apps that re-enter MountNamespace::Root.
+        let original = match NsIdentity::from_path(Path::new("/proc/self/ns/mnt")) {
+            Ok(identity) => identity,
+            Err(e) => return Report::error(STAGE_SCAN, errno_of_anyhow(&e)),
+        };
         if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
             return Report::error(STAGE_UNSHARE, last_errno());
+        }
+        let unshared = match NsIdentity::from_path(Path::new("/proc/self/ns/mnt")) {
+            Ok(identity) => identity,
+            Err(e) => return Report::error(STAGE_SCAN, errno_of_anyhow(&e)),
+        };
+        if unshared == original {
+            return Report::error(STAGE_UNSHARE, libc::EINVAL);
         }
     }
 
@@ -558,6 +570,7 @@ struct Slot {
     view: Option<Arc<ReadyNamespace>>,
     stale: bool,
     capturing: bool,
+    retrying: bool,
     last_failure: Option<String>,
 }
 
@@ -569,6 +582,7 @@ impl Default for Slot {
             view: None,
             stale: false,
             capturing: false,
+            retrying: false,
             last_failure: None,
         }
     }
@@ -583,7 +597,6 @@ struct ReadyNamespace {
 pub struct MountNamespaceManager {
     clean: Mutex<Slot>,
     root: Mutex<Slot>,
-    retrying: AtomicBool,
 }
 
 impl MountNamespaceManager {
@@ -592,7 +605,6 @@ impl MountNamespaceManager {
         Self {
             clean: Mutex::new(Slot::default()),
             root: Mutex::new(Slot::default()),
-            retrying: AtomicBool::new(false),
         }
     }
 
@@ -635,13 +647,14 @@ impl MountNamespaceManager {
     /// reclaimed by the holder, not by this cache.
     pub fn invalidate(&self, namespace_type: MountNamespace) {
         let mut slot = self.slot(namespace_type).lock().unwrap();
-        if slot.view.is_none() && !slot.capturing && slot.last_failure.is_none() {
+        if slot.view.is_none() && !slot.capturing && !slot.retrying && slot.last_failure.is_none() {
             return;
         }
         slot.generation = slot.generation.wrapping_add(1);
         slot.view = None;
         slot.stale = false;
         slot.capturing = false;
+        slot.retrying = false;
         slot.last_failure = None;
         info!(
             "retired the {} mount namespace (generation {})",
@@ -733,16 +746,42 @@ impl MountNamespaceManager {
         }
     }
 
-    /// Claims the one background retry slot. Returns false when one is already running.
-    pub fn begin_retry(&self) -> bool {
-        self.retrying
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    /// Claims the one background retry slot for the current `Clean` generation.
+    pub fn begin_retry(&self) -> Option<u64> {
+        let mut slot = self.clean.lock().unwrap();
+        if slot.retrying {
+            return None;
+        }
+        slot.retrying = true;
+        Some(slot.generation)
     }
 
-    /// Releases the background retry slot.
-    pub fn end_retry(&self) {
-        self.retrying.store(false, Ordering::Release);
+    /// Returns whether a retry loop bound to `generation` still matches the active slot.
+    pub fn retry_active(&self, generation: u64) -> bool {
+        let slot = self.clean.lock().unwrap();
+        slot.retrying && slot.generation == generation && !(slot.view.is_some() && !slot.stale)
+    }
+
+    /// Captures and publishes `Clean` only if `generation` is still current.
+    pub fn save_clean_for_generation(&self, pid: i32, expected_generation: u64) -> Result<()> {
+        {
+            let slot = self.clean.lock().unwrap();
+            if slot.generation != expected_generation {
+                bail!(
+                    "the {} namespace was retired before retry ran",
+                    describe(MountNamespace::Clean)
+                );
+            }
+        }
+        self.save_mount_namespace(pid, MountNamespace::Clean)
+    }
+
+    /// Releases the background retry slot if it still belongs to `generation`.
+    pub fn end_retry(&self, generation: u64) {
+        let mut slot = self.clean.lock().unwrap();
+        if slot.generation == generation {
+            slot.retrying = false;
+        }
     }
 }
 
@@ -786,18 +825,12 @@ fn prepare(pid: i32, namespace_type: MountNamespace) -> Result<ReadyNamespace> {
         .context("the descriptor the helper sent is not a mount namespace")?;
 
     match namespace_type {
-        MountNamespace::Root => {
-            if identity != source {
-                bail!(
-                    "the captured root namespace {:?} is not the source namespace {:?}",
-                    identity,
-                    source
-                );
-            }
-        }
-        MountNamespace::Clean => {
+        MountNamespace::Root | MountNamespace::Clean => {
             if identity == source {
-                bail!("the captured clean namespace is still the source namespace");
+                bail!(
+                    "the captured {} namespace is still the source namespace",
+                    describe(namespace_type)
+                );
             }
         }
     }
@@ -835,21 +868,27 @@ fn run_helper_process(
     // keep the accept path blocked past the bound this capture was given.
     let deadline = Instant::now() + HELPER_TIMEOUT;
     let child_fd = child_sock.as_raw_fd();
-    // The descriptor number is all the helper needs from us, so let it survive exec.
-    if unsafe { libc::fcntl(child_fd, libc::F_SETFD, 0) } == -1 {
-        return Err(Error::last_os_error())
-            .context("cannot clear close-on-exec on the helper socket");
-    }
-
     let exe = std::env::current_exe().context("cannot resolve the daemon executable")?;
-    let mut child = Command::new(&exe)
+    let mut command = Command::new(&exe);
+    command
         .arg(HELPER_COMMAND)
         .arg(pid.to_string())
         .arg(u8::from(namespace_type).to_string())
         .arg(child_fd.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // Clear close-on-exec inside pre_exec (after fork, before exec) so concurrent
+    // Command::spawn() calls on other threads cannot inherit child_fd.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(child_fd, libc::F_SETFD, 0) == -1 {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("cannot spawn the helper at {}", exe.display()))?;
     drop(child_sock);
@@ -904,7 +943,7 @@ fn wait_bounded(child: &mut Child, deadline: Instant) -> Result<std::process::Ex
 /// Returns `Ok` only when the helper proved that nothing remains, so a caller can keep
 /// its "not cleaned" state instead of assuming the namespace is clean.
 pub fn clean_namespace(pid: i32) -> Result<()> {
-    if pid <= 0 {
+    if pid <= 1 {
         return Err(Error::from_raw_os_error(libc::EINVAL))
             .context("the target pid is not valid");
     }
@@ -912,19 +951,25 @@ pub fn clean_namespace(pid: i32) -> Result<()> {
         UnixStream::pair().context("cannot create the helper socket pair")?;
     let deadline = Instant::now() + HELPER_TIMEOUT;
     let child_fd = child_sock.as_raw_fd();
-    if unsafe { libc::fcntl(child_fd, libc::F_SETFD, 0) } == -1 {
-        return Err(Error::last_os_error())
-            .context("cannot clear close-on-exec on the helper socket");
-    }
 
     let exe = std::env::current_exe().context("cannot resolve the daemon executable")?;
-    let mut child = Command::new(&exe)
+    let mut command = Command::new(&exe);
+    command
         .arg(CLEAN_HELPER_COMMAND)
         .arg(pid.to_string())
         .arg(child_fd.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(child_fd, libc::F_SETFD, 0) == -1 {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("cannot spawn the helper at {}", exe.display()))?;
     drop(child_sock);
@@ -1223,5 +1268,24 @@ mod tests {
         manager.invalidate(MountNamespace::Clean);
 
         assert!(manager.get_namespace_fd(MountNamespace::Clean).is_none());
+    }
+
+    #[test]
+    fn retry_generation_resets_on_invalidate() {
+        let manager = MountNamespaceManager::new();
+        let gen1 = manager.begin_retry().expect("initial retry should succeed");
+        assert!(manager.begin_retry().is_none());
+        assert!(manager.retry_active(gen1));
+
+        manager.invalidate(MountNamespace::Clean);
+        assert!(!manager.retry_active(gen1));
+
+        let gen2 = manager
+            .begin_retry()
+            .expect("invalidate must free retry for the new generation");
+        assert_ne!(gen1, gen2);
+        manager.end_retry(gen1);
+        assert!(manager.retry_active(gen2));
+        manager.end_retry(gen2);
     }
 }

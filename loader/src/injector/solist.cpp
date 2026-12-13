@@ -65,10 +65,22 @@ bool initialize() {
 
     g_module_load_counter =
         ElfParser::findDirectSymbol<uint64_t>(linker, "__dl__ZL21g_module_load_counter");
+    if (g_module_load_counter == nullptr) {
+        const auto name = linker.findSymbolNameByPrefix("__dl__ZL21g_module_load_counter.llvm.");
+        if (!name.empty()) {
+            g_module_load_counter = ElfParser::findDirectSymbol<uint64_t>(linker, name);
+        }
+    }
     if (g_module_load_counter != nullptr) LOGV("found symbol g_module_load_counter");
 
     g_module_unload_counter =
         ElfParser::findDirectSymbol<uint64_t>(linker, "__dl__ZL23g_module_unload_counter");
+    if (g_module_unload_counter == nullptr) {
+        const auto name = linker.findSymbolNameByPrefix("__dl__ZL23g_module_unload_counter.llvm.");
+        if (!name.empty()) {
+            g_module_unload_counter = ElfParser::findDirectSymbol<uint64_t>(linker, name);
+        }
+    }
     if (g_module_unload_counter != nullptr) LOGV("found symbol g_module_unload_counter");
 
     somain = ElfParser::resolveSymbolPointer<SoInfoWrapper>(linker, somain_sym_name.data());
@@ -219,10 +231,18 @@ bool dropSoPath(const char *target_path, bool unload, uintptr_t *out_base, size_
         if (unload) {
             target->setConstructorCalled(false);
             SoInfoWrapper::soinfo_unload(target);
-            target->setConstructorCalled(true);
+            // soinfo_unload calls soinfo_free and zeroes target when refcount hits 0; only
+            // restore constructors_called if target remained linked in solinker.
+            bool still_present = false;
+            for (auto *iter = solinker; iter; iter = iter->getNext()) {
+                if (iter == target) {
+                    still_present = true;
+                    break;
+                }
+            }
+            if (still_present) target->setConstructorCalled(true);
         } else {
             SoInfoWrapper::soinfo_free(target);
-            target->setSize(size);
         }
         path_found = true;
     }

@@ -65,17 +65,21 @@ zygote_next_mount_plan build_zygote_next_mount_plan(const std::vector<mount_info
         if (it != by_id.end()) plan.parent[i] = static_cast<int>(it->second);
     }
 
+    std::vector<uint8_t> visit_state(count, 0);  // 0 = unvisited, 1 = active chain, 2 = done
     for (std::size_t i = 0; i < count; i++) {
+        if (visit_state[i] == 2) continue;
         std::vector<std::size_t> chain;
         std::size_t current = i;
-        while (current < count && plan.depth[current] == 0) {
+        while (current < count && visit_state[current] == 0) {
+            visit_state[current] = 1;
             chain.push_back(current);
             const int parent = plan.parent[current];
             current = parent >= 0 ? static_cast<std::size_t>(parent) : count;
         }
-        int depth = current < count ? plan.depth[current] : 0;
+        int depth = (current < count && visit_state[current] == 2) ? plan.depth[current] : 0;
         for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
             plan.depth[*it] = ++depth;
+            visit_state[*it] = 2;
         }
     }
 

@@ -57,14 +57,13 @@ void spoof_virtual_maps(const char *path, bool clear_write_permission) {
                 mprotect(addr, size, PROT_READ);
             }
             memcpy(copy, addr, size);
-            // Overwrite the original mapping with our anonymous copy
+            // Overwrite the original mapping with our anonymous copy. On success,
+            // mremap(..., MREMAP_FIXED) atomically unmaps `copy`; only unmap on failure.
             if (mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr) == MAP_FAILED) {
                 LOGE("mremap failed for %s [%p, %p]", map.path.c_str(), addr, (void *) map.end);
+                munmap(copy, size);
+                continue;
             }
-            // The backup copy is now at the original address, we can unmap our temporary one.
-            // Note: The man page for mremap is ambiguous on whether the old mapping at 'copy'
-            // is unmapped. To be safe and avoid potential leaks, we explicitly unmap it.
-            munmap(copy, size);
             // Restore the original permissions
             mprotect(addr, size, map.perms);
             prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, size, "dalvik-DEX data");
@@ -117,6 +116,12 @@ void spoof_zygote_fossil(char *search_from, char *search_to, const char *anchor)
 
     Fossil::MountArgv clean_fossil_to_write(clean_entry, suspicious_fossil.getStartAddress(),
                                             suspicious_fossil.getBaseFlags());
+    const size_t budget = suspicious_fossil.getFossilSize() + suspicious_fossil.getRemnantSize();
+    if (clean_fossil_to_write.getFossilSize() > budget) {
+        LOGW("spoof template (%zu bytes) exceeds fossil budget (%zu bytes); skipping overwrite",
+             clean_fossil_to_write.getFossilSize(), budget);
+        return;
+    }
     clean_fossil_to_write.dump("spoofed fossil");
 
     suspicious_fossil.cleanMemory();

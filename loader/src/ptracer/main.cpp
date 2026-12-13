@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 #include "daemon.hpp"  // For GetTmpPath
@@ -280,8 +281,9 @@ static int handle_trace(int argc, char **argv) {
     errno = 0;  // Reset errno before the call
     long pid_val = strtol(argv[2], &end_ptr, 10);
 
-    // Validate the conversion
-    if (*end_ptr != '\0' || errno != 0 || pid_val <= 0) {
+    // Validate the conversion without truncating values > INT_MAX into pid_t.
+    if (*end_ptr != '\0' || errno != 0 || pid_val <= 0 ||
+        pid_val > std::numeric_limits<pid_t>::max()) {
         fprintf(stderr, "error: invalid PID specified: '%s'\n", argv[2]);
         return EXIT_FAILURE;
     }

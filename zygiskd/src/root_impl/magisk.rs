@@ -75,28 +75,26 @@ pub fn uid_granted_root(uid: i32) -> bool {
     false
 }
 
-/// Checks if a UID is on the denylist by querying the Magisk database.
+/// Checks if any package sharing a UID is on the denylist by querying the Magisk database.
 pub fn uid_should_umount(uid: i32) -> bool {
-    // 1. Find the primary package name for the given UID.
     let packages_list = match run_command("pm", &["list", "packages", "--uid", &uid.to_string()]) {
         Some(list) => list,
         None => return false,
     };
 
-    let pkg_name = packages_list
+    for pkg_name in packages_list
         .lines()
-        .find_map(|line| line.trim().strip_prefix("package:"))
-        .and_then(|pkg| pkg.split(' ').next());
-
-    let pkg_name = match pkg_name {
-        Some(name) => name,
-        None => return false,
-    };
-
-    // 2. Check if that package name is in the denylist table.
-    let query = format!("SELECT 1 FROM denylist WHERE package_name=\"{pkg_name}\" LIMIT 1");
-    if let Some(output) = run_command("magisk", &["--sqlite", &query]) {
-        return !output.trim().is_empty();
+        .filter_map(|line| line.trim().strip_prefix("package:"))
+        .filter_map(|pkg| pkg.split_whitespace().next())
+        .filter(|pkg| !pkg.is_empty())
+    {
+        let escaped = pkg_name.replace('"', "\"\"");
+        let query = format!("SELECT 1 FROM denylist WHERE package_name=\"{escaped}\" LIMIT 1");
+        if let Some(output) = run_command("magisk", &["--sqlite", &query]) {
+            if !output.trim().is_empty() {
+                return true;
+            }
+        }
     }
     false
 }

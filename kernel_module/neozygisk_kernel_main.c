@@ -169,11 +169,12 @@ static int __init nz_kernel_init(void) {
 
 err_rollback:
     nz_module_hide_exit();
+    /* Unregister tracepoints before tearing down exit-hooked hide workqueues. */
+    if (nz_lifecycle_active) nz_lifecycle_exit();
     if (nz_fd_hide_active) nz_fd_hide_exit();
     if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
-    if (nz_lifecycle_active) nz_lifecycle_exit();
     proc_remove(nz_proc_root);
     nz_proc_root = NULL;
 
@@ -192,11 +193,12 @@ static void __exit nz_kernel_exit(void) {
      * still be removed even though the feature never became active.
      */
     nz_module_hide_exit();
+    /* Unregister tracepoints before tearing down exit-hooked hide workqueues. */
+    if (nz_lifecycle_active) nz_lifecycle_exit();
     if (nz_fd_hide_active) nz_fd_hide_exit();
     if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
-    if (nz_lifecycle_active) nz_lifecycle_exit();
     if (nz_proc_root) proc_remove(nz_proc_root);
     nz_proc_root = NULL;
 

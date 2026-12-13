@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef O_CLOEXEC
@@ -25,6 +26,25 @@
 #endif
 
 namespace {
+
+std::string unescape_mount_field(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 3 < raw.size() &&
+            raw[i + 1] >= '0' && raw[i + 1] <= '7' &&
+            raw[i + 2] >= '0' && raw[i + 2] <= '7' &&
+            raw[i + 3] >= '0' && raw[i + 3] <= '7') {
+            const unsigned int val = static_cast<unsigned int>(
+                    ((raw[i + 1] - '0') << 6) | ((raw[i + 2] - '0') << 3) | (raw[i + 3] - '0'));
+            out.push_back(static_cast<char>(val));
+            i += 3;
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
 
 /// Parses one "id parent major:minor root target options - type source super" record.
 ///
@@ -52,6 +72,8 @@ bool parse_mount_info_line(const std::string &line, mount_info *info) {
         !next_field(&info->root) || !next_field(&info->target)) {
         return false;
     }
+    info->root = unescape_mount_field(info->root);
+    info->target = unescape_mount_field(info->target);
 
     char *end = nullptr;
     errno = 0;
@@ -91,6 +113,7 @@ bool parse_mount_info_line(const std::string &line, mount_info *info) {
     };
 
     if (!next_right_field(&info->type) || !next_right_field(&info->source)) return false;
+    info->source = unescape_mount_field(info->source);
     while (pos < line.size() && line[pos] == ' ') pos++;
     info->fs_options.assign(line, pos, line.size() - pos);
 

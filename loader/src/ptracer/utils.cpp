@@ -294,26 +294,14 @@ uintptr_t push_string(int pid, struct user_regs_struct &regs, const char *str) {
 
 namespace {
 
-#ifndef PTRACE_EVENT_SYSCALL
-// Bionic does not expose the syscall trace event, but the kernel reports it.
-#define PTRACE_EVENT_SYSCALL 1
-#endif
-
 /// Checks whether a wait status describes a syscall stop.
 ///
-/// The x86 kernels report a syscall stop as SIGTRAP|0x80 without a ptrace
-/// event, the other architectures use the PTRACE_EVENT_SYSCALL event.
+/// With PTRACE_O_TRACESYSGOOD, Linux reports syscall stops as SIGTRAP | 0x80
+/// with event == 0 across all architectures (do not match event == 1, which
+/// is PTRACE_EVENT_FORK).
 bool is_syscall_stop(int status) {
     if (!WIFSTOPPED(status)) return false;
-    // The signal field of a wait status is eight bits wide, the 0x80 bit marks
-    // a syscall stop on x86. WSTOPSIG() masks that bit away, so the raw field
-    // has to be used here.
-    if (((status >> 8) & 0xff) == (SIGTRAP | 0x80)) return true;
-#if defined(__aarch64__) || defined(__arm__)
-    return (status >> 16) == PTRACE_EVENT_SYSCALL;
-#else
-    return false;
-#endif
+    return (status >> 16) == 0 && ((status >> 8) & 0xff) == (SIGTRAP | 0x80);
 }
 
 #if defined(__aarch64__)
@@ -649,26 +637,47 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
         return 0;
     }
 
-    ptrace(PTRACE_CONT, pid, 0, 0);
-    int status;
-    wait_for_trace(pid, &status, __WALL);  // wait_for_trace handles intermediate stops
+    int inject_sig = 0;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        if (ptrace(PTRACE_CONT, pid, 0, inject_sig) == -1) {
+            PLOGE("remote_call: ptrace(PTRACE_CONT) failed");
+            return 0;
+        }
+        inject_sig = 0;
+        int status = 0;
+        wait_for_trace(pid, &status, __WALL);  // wait_for_trace handles intermediate stops
 
-    if (!get_regs(pid, regs)) {
-        LOGE("remote_call: failed to get registers after call");
-        return 0;
-    }
+        if (!get_regs(pid, regs)) {
+            LOGE("remote_call: failed to get registers after call");
+            return 0;
+        }
 
-    // We expect the tracee to stop at our fake return address.
-    if (WIFSTOPPED(status) && static_cast<uintptr_t>(regs.REG_IP) == return_addr) {
-        LOGV("remote call returned, result: 0x%" PRIXPTR, (uintptr_t) regs.REG_RET);
-        if (ok) *ok = true;
-        return regs.REG_RET;
-    } else {
+        // We expect the tracee to stop at our fake return address.
+        if (WIFSTOPPED(status) && static_cast<uintptr_t>(regs.REG_IP) == return_addr) {
+            LOGV("remote call returned, result: 0x%" PRIXPTR, (uintptr_t) regs.REG_RET);
+            if (ok) *ok = true;
+            return regs.REG_RET;
+        }
+
+        if (WIFSTOPPED(status)) {
+            const int sig = WSTOPSIG(status);
+            const int event = WPTEVENT(status);
+            if (event == 0 && sig != SIGTRAP && sig != SIGSEGV && sig != SIGILL &&
+                sig != SIGBUS && sig != SIGABRT && sig != SIGFPE && sig != SIGSYS) {
+                LOGV("remote_call: forwarding unrelated signal %s (%d)", sigabbrev_np(sig), sig);
+                inject_sig = (sig == SIGSTOP) ? 0 : sig;
+                continue;
+            }
+        }
+
         LOGE("process stopped unexpectedly after remote call: %s at ip=0x%" PRIXPTR
              ", expected stop at 0x%" PRIXPTR,
              parse_status(status).c_str(), (uintptr_t) regs.REG_IP, return_addr);
         return 0;
     }
+
+    LOGE("remote_call: exceeded signal retry limit without returning to 0x%" PRIXPTR, return_addr);
+    return 0;
 }
 
 bool remote_call_checked(int pid, struct user_regs_struct &regs, uintptr_t func_addr,

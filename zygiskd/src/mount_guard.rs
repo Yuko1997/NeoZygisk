@@ -236,6 +236,11 @@ pub fn sync_app_profiles() {
     );
 }
 
+/// Returns whether kernel `setuid_task_work` UID policy sync is active.
+pub fn is_setuid_policy_sync_enabled() -> bool {
+    SETUID_POLICY_SYNC_ENABLED.load(Ordering::Relaxed)
+}
+
 /// Pushes a single app UID's live App Profile exemption state to the kernel
 /// before `SpecializeCommon()` calls `setresuid()`.
 pub fn sync_uid_policy(uid: i32, exempt: bool) {

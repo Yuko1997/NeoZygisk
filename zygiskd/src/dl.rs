@@ -9,6 +9,7 @@
 
 use anyhow::{Result, bail};
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::Path;
 
 // --- FFI Constants and Structs for Android Linker ---
 
@@ -66,11 +67,13 @@ type AndroidCreateNamespaceFn = unsafe extern "C" fn(
 /// specified library into that namespace. This is crucial for isolating modules.
 pub fn dlopen(path: &str, flags: i32) -> Result<*mut c_void> {
     let filename = CString::new(path)?;
+    let dir = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir_cstr = CString::new(dir.as_os_str().as_encoded_bytes())?;
     let filename_ptr = filename.as_ptr();
-
-    // The library path for the new namespace should be the directory of the library itself.
-    let mut path_bytes = filename.into_bytes_with_nul();
-    let dir_ptr = unsafe { libc::dirname(path_bytes.as_mut_ptr() as *mut c_char) };
+    let dir_ptr = dir_cstr.as_ptr();
 
     let mut info = AndroidDlextinfo {
         flags: 0,
@@ -124,7 +127,12 @@ pub fn dlopen(path: &str, flags: i32) -> Result<*mut c_void> {
     // Load the library using the extended info.
     let result = unsafe { android_dlopen_ext(filename_ptr, flags, &info) };
     if result.is_null() {
-        let error_msg = unsafe { CStr::from_ptr(libc::dlerror()).to_string_lossy() };
+        let err_ptr = unsafe { libc::dlerror() };
+        let error_msg = if err_ptr.is_null() {
+            std::borrow::Cow::Borrowed("unknown dlerror")
+        } else {
+            unsafe { CStr::from_ptr(err_ptr).to_string_lossy() }
+        };
         bail!("dlopen failed for {}: {}", path, error_msg);
     }
 

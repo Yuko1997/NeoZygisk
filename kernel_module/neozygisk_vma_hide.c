@@ -628,7 +628,7 @@ void nz_vma_hide_exit(void) {
     if (!READ_ONCE(nz_vma_active)) return;
 
     WRITE_ONCE(nz_vma_active, false);
-    cancel_delayed_work_sync(&nz_vma_gc_work);
+    smp_mb();
 
     if (nz_smap_probe_active) {
         unregister_kretprobe(&nz_smap_probe);
@@ -640,6 +640,9 @@ void nz_vma_hide_exit(void) {
     }
     proc_remove(nz_vma_proc);
     nz_vma_proc = NULL;
+
+    /* Cancel delayed GC only after all probes, tracepoints, and proc writers are gone. */
+    cancel_delayed_work_sync(&nz_vma_gc_work);
 
     nz_vma_clear_all();
     rcu_barrier();

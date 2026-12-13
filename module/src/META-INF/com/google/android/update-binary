@@ -64,8 +64,8 @@ print_modname() {
 abort() {
   ui_print "$1"
   $BOOTMODE || recovery_cleanup
-  [ -n $MODPATH ] && rm -rf $MODPATH
-  rm -rf $TMPDIR
+  [ -n "$MODPATH" ] && rm -rf "$MODPATH"
+  rm -rf "$TMPDIR"
   exit 1
 }
 

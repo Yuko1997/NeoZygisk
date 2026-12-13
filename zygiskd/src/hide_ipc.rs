@@ -19,8 +19,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 const VMA_HIDE_PROC: &str = "/proc/soc_info/mem_info";
@@ -44,8 +45,8 @@ const CAP_FD_HIDE: u8 = 1 << 2;
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
 
-const MAX_IN_BUF: usize = 512;
-const MAX_OUT_BUF: usize = 512;
+const MAX_IN_BUF: usize = 4096;
+const MAX_OUT_BUF: usize = 4096;
 
 struct NewClient {
     pid: i32,
@@ -55,6 +56,7 @@ struct NewClient {
 struct ReactorHandle {
     tx: Sender<NewClient>,
     wake_fd: OwnedFd,
+    alive: Arc<AtomicBool>,
 }
 
 struct HideClient {
@@ -70,8 +72,7 @@ enum FrameStatus {
     FatalReply(u8),
 }
 
-static REACTOR: OnceLock<ReactorHandle> = OnceLock::new();
-static REACTOR_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REACTOR: Mutex<Option<ReactorHandle>> = Mutex::new(None);
 
 fn available_caps() -> u8 {
     let mut caps = 0u8;
@@ -291,16 +292,51 @@ fn flush_out(client: &mut HideClient) -> bool {
     true
 }
 
+fn process_pending_frames(client: &mut HideClient) -> bool {
+    while !client.in_buf.is_empty() {
+        match process_frame(client.pid, &client.in_buf) {
+            FrameStatus::NeedMore => break,
+            FrameStatus::Reply(reply, consumed) => {
+                client.in_buf.drain(..consumed);
+                if client.out_buf.len() >= MAX_OUT_BUF
+                    && (!flush_out(client) || client.out_buf.len() >= MAX_OUT_BUF)
+                {
+                    return false;
+                }
+                client.out_buf.push(reply);
+            }
+            FrameStatus::FatalReply(reply) => {
+                if client.out_buf.len() >= MAX_OUT_BUF {
+                    let _ = flush_out(client);
+                }
+                if client.out_buf.len() < MAX_OUT_BUF {
+                    client.out_buf.push(reply);
+                }
+                let _ = flush_out(client);
+                return false;
+            }
+        }
+    }
+    flush_out(client)
+}
+
 fn handle_client_readable(client: &mut HideClient) -> bool {
     let mut tmp = [0u8; 256];
+    let mut eof = false;
     loop {
         match client.stream.read(&mut tmp) {
-            Ok(0) => return false,
+            Ok(0) => {
+                eof = true;
+                break;
+            }
             Ok(n) => {
                 if client.in_buf.len() + n > MAX_IN_BUF {
                     return false;
                 }
                 client.in_buf.extend_from_slice(&tmp[..n]);
+                if !process_pending_frames(client) {
+                    return false;
+                }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -308,30 +344,11 @@ fn handle_client_readable(client: &mut HideClient) -> bool {
         }
     }
 
-    while !client.in_buf.is_empty() {
-        match process_frame(client.pid, &client.in_buf) {
-            FrameStatus::NeedMore => break,
-            FrameStatus::Reply(reply, consumed) => {
-                client.in_buf.drain(..consumed);
-                if client.out_buf.len() >= MAX_OUT_BUF {
-                    return false;
-                }
-                client.out_buf.push(reply);
-                if !flush_out(client) {
-                    return false;
-                }
-            }
-            FrameStatus::FatalReply(reply) => {
-                if client.out_buf.len() < MAX_OUT_BUF {
-                    client.out_buf.push(reply);
-                    let _ = flush_out(client);
-                }
-                return false;
-            }
-        }
+    if !process_pending_frames(client) {
+        return false;
     }
 
-    true
+    !eof
 }
 
 fn drain_wakeup(wake_fd: &OwnedFd) {
@@ -357,11 +374,24 @@ fn drain_wakeup(wake_fd: &OwnedFd) {
     }
 }
 
-fn run_reactor(rx: mpsc::Receiver<NewClient>, wake_fd: OwnedFd) {
+struct ReactorAliveGuard(Arc<AtomicBool>);
+
+impl Drop for ReactorAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn run_reactor(rx: mpsc::Receiver<NewClient>, wake_fd: OwnedFd, alive: Arc<AtomicBool>) {
+    let _guard = ReactorAliveGuard(alive);
     let mut clients: Vec<HideClient> = Vec::new();
 
     loop {
         while let Ok(new_client) = rx.try_recv() {
+            if let Err(e) = new_client.stream.set_nonblocking(true) {
+                warn!("hide_ipc: set_nonblocking failed for pid={}: {}", new_client.pid, e);
+                continue;
+            }
             clients.push(HideClient {
                 pid: new_client.pid,
                 stream: new_client.stream,
@@ -434,14 +464,11 @@ fn run_reactor(rx: mpsc::Receiver<NewClient>, wake_fd: OwnedFd) {
     }
 }
 
-fn reactor() -> Result<&'static ReactorHandle> {
-    if let Some(handle) = REACTOR.get() {
-        return Ok(handle);
-    }
-
-    let _guard = REACTOR_INIT.lock().unwrap();
-    if let Some(handle) = REACTOR.get() {
-        return Ok(handle);
+fn spawn_reactor_locked(guard: &mut Option<ReactorHandle>) -> Result<(Sender<NewClient>, OwnedFd)> {
+    if let Some(handle) = guard.as_ref() {
+        if handle.alive.load(Ordering::Acquire) {
+            return Ok((handle.tx.clone(), handle.wake_fd.try_clone()?));
+        }
     }
 
     let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -450,38 +477,65 @@ fn reactor() -> Result<&'static ReactorHandle> {
     }
     let wake_fd = unsafe { OwnedFd::from_raw_fd(raw_efd) };
     let wake_fd_dup = wake_fd.try_clone().context("eventfd dup failed")?;
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_thread = Arc::clone(&alive);
 
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("hide-ipc".to_owned())
-        .spawn(move || run_reactor(rx, wake_fd_dup))
+        .spawn(move || run_reactor(rx, wake_fd_dup, alive_thread))
         .context("spawn hide-ipc reactor")?;
 
-    let _ = REACTOR.set(ReactorHandle { tx, wake_fd });
-    Ok(REACTOR.get().unwrap())
+    let wake_out = wake_fd.try_clone()?;
+    let tx_out = tx.clone();
+    *guard = Some(ReactorHandle { tx, wake_fd, alive });
+    Ok((tx_out, wake_out))
 }
 
-pub fn register_hide_socket(mut stream: UnixStream, pid: i32) -> Result<()> {
+fn reactor() -> Result<(Sender<NewClient>, OwnedFd)> {
+    let mut guard = REACTOR.lock().unwrap_or_else(|e| e.into_inner());
+    spawn_reactor_locked(&mut guard)
+}
+
+fn reset_and_respawn_reactor() -> Result<(Sender<NewClient>, OwnedFd)> {
+    let mut guard = REACTOR.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    spawn_reactor_locked(&mut guard)
+}
+
+pub fn register_hide_socket(stream: UnixStream, pid: i32) -> Result<()> {
     if pid <= 0 || available_caps() == 0 {
         debug!("hide_ipc: unavailable for pid={}", pid);
-        let _ = stream.write_u8(0);
+        let mut s = stream;
+        let _ = s.write_u8(0);
         return Ok(());
     }
 
-    let handle = reactor()?;
-    stream.write_u8(1)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
-    stream.set_nonblocking(true)?;
+    let mut ack_stream = stream.try_clone()?;
 
-    if handle.tx.send(NewClient { pid, stream }).is_err() {
-        anyhow::bail!("hide-ipc reactor stopped");
-    }
+    let (tx, wake_fd) = reactor()?;
+    let (tx, wake_fd) = match tx.send(NewClient { pid, stream }) {
+        Ok(()) => (tx, wake_fd),
+        Err(mpsc::SendError(client)) => {
+            let (tx2, wake2) = reset_and_respawn_reactor()?;
+            if tx2.send(client).is_err() {
+                let _ = ack_stream.write_u8(0);
+                anyhow::bail!("hide-ipc reactor stopped");
+            }
+            (tx2, wake2)
+        }
+    };
+    drop(tx);
+
+    ack_stream.write_u8(1)?;
+    drop(ack_stream);
 
     let val: u64 = 1;
     let _ = unsafe {
         libc::write(
-            handle.wake_fd.as_raw_fd(),
+            wake_fd.as_raw_fd(),
             &val as *const u64 as *const libc::c_void,
             std::mem::size_of::<u64>(),
         )
@@ -523,5 +577,32 @@ mod tests {
             process_frame(123, &bad_path),
             FrameStatus::Reply(STATUS_ERR, 5)
         ));
+    }
+
+    #[test]
+    fn handle_client_readable_flushes_pipelined_frames_before_eof() -> Result<()> {
+        let (mut writer, reader) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+
+        // Pipeline 600 single-byte OP_QUERY_CAPS frames (> 512B) then close write half.
+        let payload = vec![OP_QUERY_CAPS; 600];
+        writer.write_all(&payload)?;
+        writer.shutdown(std::net::Shutdown::Write)?;
+
+        let mut client = HideClient {
+            pid: 123,
+            stream: reader,
+            in_buf: Vec::new(),
+            out_buf: Vec::new(),
+        };
+        assert!(!handle_client_readable(&mut client));
+        assert!(client.in_buf.is_empty());
+        assert!(client.out_buf.is_empty());
+        drop(client);
+
+        let mut replies = Vec::new();
+        writer.read_to_end(&mut replies)?;
+        assert_eq!(replies.len(), 600);
+        Ok(())
     }
 }

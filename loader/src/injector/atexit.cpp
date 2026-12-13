@@ -16,14 +16,22 @@ namespace {
 // process did not inherit, and waiting on that would hang the app for good.
 constexpr int kLockAttempts = 8;
 
-AtexitArray *findArray(const ElfParser::ElfImage &libc) {
+AtexitArray *findArray(ElfParser::ElfImage &libc) {
     AtexitArray *g_array = nullptr;
+
+    auto find_prefixed_name = [&libc](std::string_view prefix) {
+        return libc.findSymbolNameByPrefix(prefix);
+    };
 
     // --- Primary Method: Modern, component-based symbol ---
     // On many modern systems, the `g_array` struct is exported as individual
     // global variables. The symbol `_ZL7g_array.0` points to the first field,
     // which is the start of the effective AtexitArray struct in memory.
     auto p_array_start = ElfParser::findDirectSymbol<void *>(libc, "_ZL7g_array.0");
+    if (p_array_start == nullptr) {
+        const auto name = find_prefixed_name("_ZL7g_array.0.llvm.");
+        if (!name.empty()) p_array_start = ElfParser::findDirectSymbol<void *>(libc, name);
+    }
     if (p_array_start != nullptr) {
         LOGV("found modern atexit symbol '_ZL7g_array.0' at %p", p_array_start);
         g_array = reinterpret_cast<AtexitArray *>(p_array_start);
@@ -32,6 +40,10 @@ AtexitArray *findArray(const ElfParser::ElfImage &libc) {
         // On older systems, the entire AtexitArray struct was exported under a single symbol name.
         LOGV("modern atexit symbol not found, trying legacy '_ZL7g_array'");
         g_array = ElfParser::findDirectSymbol<AtexitArray>(libc, "_ZL7g_array");
+        if (g_array == nullptr) {
+            const auto name = find_prefixed_name("_ZL7g_array.llvm.");
+            if (!name.empty()) g_array = ElfParser::findDirectSymbol<AtexitArray>(libc, name);
+        }
     }
 
     // --- Validation ---

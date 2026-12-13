@@ -1,7 +1,10 @@
 #!/system/bin/sh
 
 DEBUG=@DEBUG@
-MODDIR=${0%/*}
+case "$0" in
+  */*) MODDIR=${0%/*} ;;
+  *) MODDIR=. ;;
+esac
 
 # Debug builds capture every Android log buffer from the earliest module stage.
 # Keep a bounded set of rotated files so an unattended boot cannot fill storage.
@@ -134,6 +137,6 @@ fi
 
 # A shim: the rules live in the tracer, which a manager cannot call directly because it
 # invokes boot stages by file name. One tracer is installed, for the ABI it injects.
-TRACER=${0%/*}/bin/zygisk-ptrace64
-[ -f "$TRACER" ] || TRACER=${0%/*}/bin/zygisk-ptrace32
+TRACER=$MODDIR/bin/zygisk-ptrace64
+[ -f "$TRACER" ] || TRACER=$MODDIR/bin/zygisk-ptrace32
 exec "$TRACER" stage post-fs-data

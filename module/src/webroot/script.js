@@ -681,7 +681,9 @@ function renderKernelModules(kernel) {
   } else {
     detail.push(`${t("kernel_mnt_guard")}: ${t("not_loaded")}`);
   }
-  $("v-k-detail").textContent = detail.join("\n");
+  const detailEl = $("v-k-detail");
+  detailEl.textContent = detail.join("\n");
+  detailEl.hidden = detail.length === 0;
 }
 
 function renderOverview() {

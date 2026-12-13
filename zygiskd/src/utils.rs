@@ -127,7 +127,11 @@ impl UnixStreamExt for UnixStream {
     }
 
     fn read_string(&mut self) -> Result<String> {
+        const MAX_STRING_LEN: usize = 64 * 1024;
         let len = self.read_usize()?;
+        if len > MAX_STRING_LEN {
+            anyhow::bail!("String length {} exceeds limit {}", len, MAX_STRING_LEN);
+        }
         let mut buf = vec![0u8; len];
         self.read_exact(&mut buf)?;
         Ok(String::from_utf8(buf)?)
@@ -187,32 +191,73 @@ pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
     Ok(UnixListener::from(socket))
 }
 
+struct RestoreSocketContext;
+
+impl Drop for RestoreSocketContext {
+    fn drop(&mut self) {
+        let _ = set_socket_create_context("u:r:zygote:s0");
+    }
+}
+
 /// Sends a datagram packet to a Unix socket path.
 pub fn unix_datagram_sendto(path: &str, buf: &[u8]) -> Result<()> {
     set_socket_create_context(&get_current_attr()?)?;
+    let _restore = RestoreSocketContext;
     let addr = SocketAddrUnix::new(path.as_bytes())?;
     let socket = socket(AddressFamily::UNIX, SocketType::DGRAM, None)?;
     connect(&socket, &addr)?;
     sendto(socket, buf, SendFlags::empty(), &addr)?;
-    set_socket_create_context("u:r:zygote:s0")?;
+    drop(_restore);
     Ok(())
 }
 
-/// Checks if a Unix socket is still alive and connected using `poll`.
+/// Checks if a Unix socket is still alive and connected using non-blocking `poll`.
 pub fn is_socket_alive(stream: &UnixStream) -> bool {
-    let pfd = libc::pollfd {
+    let mut pfds = [libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
-    let mut pfds = [pfd];
-    // A timeout of 0 makes poll return immediately.
-    let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 0) };
-    if ret < 0 {
-        return false;
+    }];
+    loop {
+        // A timeout of 0 makes poll return immediately.
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 0) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        // If `revents` has any flag other than POLLIN (e.g., POLLHUP, POLLERR), the socket is dead.
+        return pfds[0].revents & !libc::POLLIN == 0;
     }
-    // If `revents` has any flag other than POLLIN (e.g., POLLHUP, POLLERR), the socket is dead.
-    pfds[0].revents & !libc::POLLIN == 0
+}
+
+/// Blocks until a Unix socket becomes readable, or returns false if it closed/errored.
+pub fn wait_socket_readable(stream: &UnixStream) -> bool {
+    let mut pfds = [libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    loop {
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 1, -1) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        let revents = pfds[0].revents;
+        if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+        if (revents & libc::POLLIN) != 0 {
+            return true;
+        }
+        if (revents & libc::POLLHUP) != 0 {
+            return false;
+        }
+    }
 }
 
 // --- FFI for Android System APIs ---

@@ -1,5 +1,9 @@
 #!/system/bin/sh
 
-TRACER=${0%/*}/bin/zygisk-ptrace64
-[ -f "$TRACER" ] || TRACER=${0%/*}/bin/zygisk-ptrace32
+case "$0" in
+  */*) MODDIR=${0%/*} ;;
+  *) MODDIR=. ;;
+esac
+TRACER=$MODDIR/bin/zygisk-ptrace64
+[ -f "$TRACER" ] || TRACER=$MODDIR/bin/zygisk-ptrace32
 exec "$TRACER" status

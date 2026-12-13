@@ -18,6 +18,7 @@
 #include <linux/atomic.h>
 #include <linux/binfmts.h>
 #include <linux/cred.h>
+#include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/init.h>
@@ -92,11 +93,16 @@ static_assert(sizeof(struct nz_lifecycle_event) == NZ_LIFECYCLE_EVENT_SIZE,
               "lifecycle event ABI size mismatch");
 
 /* nz_tracked_lock must be held. */
-static bool nz_is_tracked_locked(pid_t pid) {
+static bool nz_is_tracked_locked(pid_t pid, u64 start_boottime) {
     unsigned int i;
 
     for (i = 0; i < NZ_LIFE_MAX_TRACKED; i++) {
-        if (nz_tracked[i].pid == pid) return true;
+        if (nz_tracked[i].pid != pid) continue;
+        if (start_boottime && nz_tracked[i].start_boottime &&
+            nz_tracked[i].start_boottime != start_boottime) {
+            continue;
+        }
+        return true;
     }
     return false;
 }
@@ -245,7 +251,7 @@ static void nz_on_fork(void *data, struct task_struct *parent,
         unsigned long flags;
 
         spin_lock_irqsave(&nz_tracked_lock, flags);
-        lifecycle_parent = nz_is_tracked_locked(parent->pid);
+        lifecycle_parent = nz_is_tracked_locked(parent->pid, parent->start_boottime);
         spin_unlock_irqrestore(&nz_tracked_lock, flags);
     }
     if (!lifecycle_parent) return;
@@ -342,8 +348,7 @@ static void nz_unregister(struct tracepoint **slot, void *probe) {
                   "refusing to unload, reboot required\n",
                   ret);
         for (;;) {
-            set_current_state(TASK_INTERRUPTIBLE);
-            schedule_timeout(HZ * 60);
+            msleep(1000);
         }
     }
 

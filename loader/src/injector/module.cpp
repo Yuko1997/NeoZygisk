@@ -99,7 +99,13 @@ bool ZygiskModule::RegisterModuleImpl(ApiTable *api, long *module) {
         api->v2.getFlags = [](auto) { return ZygiskModule::getFlags(); };
     }
     if (api_version >= 4) {
-        api->v4.pltHookCommit = []() { return lsplt::CommitHook(g_hook->cached_map_infos); };
+        api->v4.pltHookCommit = []() {
+            if (g_hook != nullptr) {
+                return lsplt::CommitHook(g_hook->cached_map_infos);
+            }
+            auto maps = lsplt::MapInfo::Scan();
+            return lsplt::CommitHook(maps);
+        };
         api->v4.pltHookRegister = [](dev_t dev, ino_t inode, const char *symbol, void *fn,
                                      void **backup) {
             if (dev == 0 && inode == 0 && symbol != nullptr &&
@@ -205,7 +211,9 @@ void ZygiskContext::plt_hook_exclude(const char *regex, const char *symbol) {
 
 void ZygiskContext::plt_hook_process_regex() {
     if (register_info.empty()) return;
-    for (auto &map : g_hook->cached_map_infos) {
+    std::vector<lsplt::MapInfo> local_maps;
+    auto &maps = g_hook != nullptr ? g_hook->cached_map_infos : (local_maps = lsplt::MapInfo::Scan());
+    for (auto &map : maps) {
         if (map.offset != 0 || !map.is_private || !(map.perms & PROT_READ)) continue;
         for (auto &reg : register_info) {
             if (regexec(&reg.regex, map.path.data(), 0, nullptr, 0) != 0) continue;
@@ -228,10 +236,20 @@ bool ZygiskContext::plt_hook_commit() {
     {
         mutex_guard lock(hook_info_lock);
         plt_hook_process_regex();
+        for (auto &reg : register_info) {
+            regfree(&reg.regex);
+        }
+        for (auto &ign : ignore_info) {
+            regfree(&ign.regex);
+        }
         register_info.clear();
         ignore_info.clear();
     }
-    return lsplt::CommitHook(g_hook->cached_map_infos);
+    if (g_hook != nullptr) {
+        return lsplt::CommitHook(g_hook->cached_map_infos);
+    }
+    auto maps = lsplt::MapInfo::Scan();
+    return lsplt::CommitHook(maps);
 }
 
 // -----------------------------------------------------------------
@@ -381,14 +399,20 @@ void ZygiskContext::fork_pre() {
     // First block SIGCHLD, unblock after original fork is done
     sigmask(SIG_BLOCK, SIGCHLD);
     pid = old_fork();
+    if (pid < 0) {
+        fork_failed = true;
+        return;
+    }
 
     if (!is_child()) return;
 
     // Record all open fds
     auto dir = xopen_dir("/proc/self/fd");
+    if (!dir) return;
     for (dirent *entry; (entry = readdir(dir.get()));) {
         int fd = parse_int(entry->d_name);
-        if (fd < 0 || static_cast<size_t>(fd) >= allowed_fds.size()) {
+        if (fd < 0) continue;
+        if (static_cast<size_t>(fd) >= allowed_fds.size()) {
             close(fd);
             continue;
         }
@@ -409,14 +433,25 @@ void ZygiskContext::run_modules_pre() {
     auto size = ms.size();
     for (size_t i = 0; i < size; i++) {
         auto &m = ms[i];
-        if (void *handle = DlopenMem(m.memfd, RTLD_NOW);
-            void *entry = handle ? dlsym(handle, "zygisk_module_entry") : nullptr) {
-            modules.emplace_back(i, handle, entry);
+        void *handle = DlopenMem(m.memfd, RTLD_NOW);
+        if (handle == nullptr) continue;
+        void *entry = dlsym(handle, "zygisk_module_entry");
+        if (entry == nullptr) {
+            LOGW("module %s missing zygisk_module_entry, unloading", m.name.c_str());
+            dlclose(handle);
+            had_pre_unload = true;
+            continue;
         }
+        modules.emplace_back(i, handle, entry);
     }
 
     for (auto &m : modules) {
         m.onLoad(env);
+        if (!m.valid()) {
+            LOGW("module id %d failed validation, marking for unload", m.getId());
+            m.setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            continue;
+        }
         if (flags & APP_SPECIALIZE) {
             m.preAppSpecialize(args.app);
         } else if (flags & SERVER_FORK_AND_SPECIALIZE) {
@@ -430,6 +465,7 @@ void ZygiskContext::run_modules_post() {
 
     size_t modules_unloaded = 0;
     for (const auto &m : modules) {
+        if (!m.valid()) continue;
         if (flags & APP_SPECIALIZE) {
             m.postAppSpecialize(args.app);
         } else if (flags & SERVER_FORK_AND_SPECIALIZE) {
@@ -442,14 +478,21 @@ void ZygiskContext::run_modules_post() {
         if (it->tryUnload()) modules_unloaded++;
     }
 
-    if (modules.size() > 0 && g_hook != nullptr) {
+    if (modules.size() > 0 || had_pre_unload) {
         LOGV("modules unloaded: %zu/%zu", modules_unloaded, modules.size());
-        if (modules.size() == modules_unloaded) clean_libc_trace();
+        // Scrub atexit holes whenever any module unloaded, even if others stay resident:
+        // recompact() compacts null holes left by dlclose() while preserving live entries.
+        if (modules_unloaded > 0 || had_pre_unload) clean_libc_trace();
         // "zygisk-module" is the memfd name (zygiskd.rs:264); b4d31ab fixed the same
         // stale needle in spoof_virtual_maps but missed this call site.
-        clean_linker_trace("zygisk-module", modules.size(), modules_unloaded, true);
-        g_hook->should_spoof_maps =
-            (flags & APP_SPECIALIZE) && (modules.size() - modules_unloaded) > 0;
+        clean_linker_trace("zygisk-module", modules.size() + (had_pre_unload ? 1 : 0),
+                           modules_unloaded + (had_pre_unload ? 1 : 0), true);
+        if (g_hook != nullptr) {
+            g_hook->should_spoof_maps =
+                (flags & APP_SPECIALIZE) && (modules.size() - modules_unloaded) > 0;
+        } else if (modules.size() > modules_unloaded) {
+            spoof_virtual_maps("zygisk-module", true);
+        }
     }
 }
 
@@ -478,7 +521,9 @@ void ZygiskContext::app_specialize_pre() {
         }
     }
 
-    if (!skip_zygiskd && info_flags == 0) info_flags = zygiskd::GetProcessFlags(uid);
+    if (!skip_zygiskd && (info_flags == 0 || uid != static_cast<uid_t>(args.app->uid))) {
+        info_flags = zygiskd::GetProcessFlags(uid);
+    }
 
     if ((info_flags & UNMOUNT_MASK) == UNMOUNT_MASK) {
         LOGV("[%s] is on the denylist", process);
@@ -507,7 +552,9 @@ void ZygiskContext::app_specialize_post() {
     }
 
     // Cleanups
-    env->ReleaseStringUTFChars(args.app->nice_name, process);
+    if (process != nullptr && args.app->nice_name != nullptr) {
+        env->ReleaseStringUTFChars(args.app->nice_name, process);
+    }
 }
 
 void ZygiskContext::server_specialize_pre() { run_modules_pre(); }
@@ -517,15 +564,16 @@ void ZygiskContext::server_specialize_post() { run_modules_post(); }
 // -----------------------------------------------------------------
 
 void ZygiskContext::nativeSpecializeAppProcess_pre() {
-    process = env->GetStringUTFChars(args.app->nice_name, nullptr);
-    LOGV("pre specialize [%s]", process);
+    process = args.app->nice_name != nullptr ? env->GetStringUTFChars(args.app->nice_name, nullptr)
+                                             : nullptr;
+    LOGV("pre specialize [%s]", process != nullptr ? process : "<unknown>");
     // App specialize does not check FD
     flags |= SKIP_CLOSE_LOG_PIPE;
     app_specialize_pre();
 }
 
 void ZygiskContext::nativeSpecializeAppProcess_post() {
-    LOGV("post specialize [%s]", process);
+    LOGV("post specialize [%s]", process != nullptr ? process : "<unknown>");
     app_specialize_post();
 }
 
@@ -584,8 +632,9 @@ bool abort_zygote_unmount(const std::vector<mount_info> &traces, uint32_t info_f
 }
 
 void ZygiskContext::nativeForkAndSpecialize_pre() {
-    process = env->GetStringUTFChars(args.app->nice_name, nullptr);
-    LOGV("pre forkAndSpecialize [%s]", process);
+    process = args.app->nice_name != nullptr ? env->GetStringUTFChars(args.app->nice_name, nullptr)
+                                             : nullptr;
+    LOGV("pre forkAndSpecialize [%s]", process != nullptr ? process : "<unknown>");
     flags |= APP_FORK_AND_SPECIALIZE;
 
     if (zygiskd::KernelMountGuardTakeover()) {
@@ -663,7 +712,7 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
 
 void ZygiskContext::nativeForkAndSpecialize_post() {
     if (is_child()) {
-        LOGV("post forkAndSpecialize [%s]", process);
+        LOGV("post forkAndSpecialize [%s]", process != nullptr ? process : "<unknown>");
         app_specialize_post();
     }
     fork_post();

@@ -118,10 +118,13 @@ static bool nz_uid_hidden(uid_t uid) {
 static struct path *nz_target_get(void) { return rcu_dereference(nz_target); }
 
 static void nz_maybe_schedule_auto_refresh(const struct path *target) {
+    if (!READ_ONCE(nz_path_hide_active)) return;
     if (!target || !target->dentry) return;
     if (!d_unhashed(target->dentry)) return;
-    if (atomic_cmpxchg(&nz_auto_refresh_queued, 0, 1) == 0)
+    if (atomic_cmpxchg(&nz_auto_refresh_queued, 0, 1) == 0 &&
+        READ_ONCE(nz_path_hide_active)) {
         schedule_delayed_work(&nz_resolve_work, NZ_HIDE_RETRY_INTERVAL);
+    }
 }
 
 static int nz_resolve_target(void) {
@@ -175,8 +178,15 @@ static void nz_resolve_work_fn(struct work_struct *work) {
 
     (void) work;
 
+    if (!READ_ONCE(nz_path_hide_active)) return;
+
     mutex_lock(&nz_refresh_lock);
     atomic_set(&nz_auto_refresh_queued, 0);
+
+    if (!READ_ONCE(nz_path_hide_active)) {
+        mutex_unlock(&nz_refresh_lock);
+        return;
+    }
 
     ret = nz_resolve_target();
     if (!ret) {
@@ -193,7 +203,8 @@ static void nz_resolve_work_fn(struct work_struct *work) {
         return;
     }
 
-    schedule_delayed_work(&nz_resolve_work, NZ_HIDE_RETRY_INTERVAL);
+    if (READ_ONCE(nz_path_hide_active))
+        schedule_delayed_work(&nz_resolve_work, NZ_HIDE_RETRY_INTERVAL);
     mutex_unlock(&nz_refresh_lock);
 }
 
@@ -252,6 +263,7 @@ static int nz_add_extra_path(const char *raw) {
 
     if (!raw || raw[0] != '/') return -EINVAL;
     if (strchr(raw, '\n') || strchr(raw, '\r')) return -EINVAL;
+    if (strlen(raw) >= NZ_HIDE_PATH_LEN) return -ENAMETOOLONG;
 
     entry = kzalloc(sizeof(*entry), GFP_KERNEL);
     if (!entry) return -ENOMEM;
@@ -290,12 +302,13 @@ static int nz_add_extra_path(const char *raw) {
     return 0;
 }
 
-static void nz_del_extra_path(const char *raw) {
+static int nz_del_extra_path(const char *raw) {
     struct nz_extra_path *cur, *tmp;
     char norm[NZ_HIDE_PATH_LEN];
     size_t len;
 
-    if (!raw || raw[0] != '/') return;
+    if (!raw || raw[0] != '/') return -EINVAL;
+    if (strlen(raw) >= NZ_HIDE_PATH_LEN) return -ENAMETOOLONG;
     strscpy(norm, raw, sizeof(norm));
     len = strlen(norm);
     while (len > 1 && norm[len - 1] == '/') norm[--len] = '\0';
@@ -310,6 +323,7 @@ static void nz_del_extra_path(const char *raw) {
         }
     }
     mutex_unlock(&nz_target_lock);
+    return 0;
 }
 
 static void nz_clear_extra_paths(void) {
@@ -552,7 +566,7 @@ static ssize_t nz_proc_write(struct file *file, const char __user *buf,
         atomic_set(&nz_auto_refresh_queued, 0);
         nz_resolve_retries = 0;
         ret = nz_resolve_target();
-        if (ret)
+        if (ret && READ_ONCE(nz_path_hide_active))
             schedule_delayed_work(&nz_resolve_work, NZ_HIDE_RETRY_INTERVAL);
         mutex_unlock(&nz_refresh_lock);
         if (ret) return ret;
@@ -563,7 +577,8 @@ static ssize_t nz_proc_write(struct file *file, const char __user *buf,
         int ret = nz_add_extra_path(cmd + 9);
         if (ret) return ret;
     } else if (!strncmp(cmd, "del_path=", 9)) {
-        nz_del_extra_path(cmd + 9);
+        int ret = nz_del_extra_path(cmd + 9);
+        if (ret) return ret;
     } else if (!strcmp(cmd, "clear_paths")) {
         nz_clear_extra_paths();
     } else {
@@ -636,9 +651,11 @@ int nz_path_hide_init(void) {
 void nz_path_hide_exit(void) {
     struct path *target;
 
-    if (!nz_path_hide_active) return;
+    if (!READ_ONCE(nz_path_hide_active)) return;
 
-    cancel_delayed_work_sync(&nz_resolve_work);
+    WRITE_ONCE(nz_path_hide_active, false);
+    smp_mb();
+
     if (nz_perm_probe_active) {
         unregister_kretprobe(&nz_perm_probe);
         nz_perm_probe_active = false;
@@ -646,6 +663,9 @@ void nz_path_hide_exit(void) {
     unregister_kretprobe(&nz_stat_probe);
     proc_remove(nz_proc);
     nz_proc = NULL;
+
+    /* Cancel only after probes and proc writers are gone so it cannot re-arm. */
+    cancel_delayed_work_sync(&nz_resolve_work);
 
     mutex_lock(&nz_target_lock);
     target =
@@ -663,6 +683,5 @@ void nz_path_hide_exit(void) {
     rcu_barrier();
     flush_work(&nz_extra_free_work);
 
-    nz_path_hide_active = false;
     nz_pr_info("neozygisk_path_hide: unloaded\n");
 }

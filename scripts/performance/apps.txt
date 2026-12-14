@@ -1,0 +1,21 @@
+# Benchmark app set. One package per line; blank lines and '#' comments are ignored.
+com.tencent.mm
+com.eg.android.AlipayGphone
+com.taobao.taobao
+com.jingdong.app.mall
+com.xunmeng.pinduoduo
+com.ss.android.ugc.aweme
+tv.danmaku.bili
+com.xingin.xhs
+com.zhihu.android
+com.netease.cloudmusic
+com.tencent.qqmusic
+com.tencent.mobileqq
+com.tencent.wework
+com.autonavi.minimap
+com.baidu.BaiduMap
+com.sankuai.meituan
+me.ele
+com.sdu.didi.psnger
+com.coolapk.market
+com.android.chrome

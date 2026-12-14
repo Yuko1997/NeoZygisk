@@ -1,0 +1,9 @@
+# Quick benchmark set: 8 representative apps, one cold start each.
+com.tencent.mm
+com.eg.android.AlipayGphone
+com.taobao.taobao
+com.jingdong.app.mall
+com.ss.android.ugc.aweme
+tv.danmaku.bili
+com.android.chrome
+com.autonavi.minimap

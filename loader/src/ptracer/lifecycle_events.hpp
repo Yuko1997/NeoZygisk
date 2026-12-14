@@ -7,8 +7,8 @@
 class AppMonitor;
 
 /// Optional kernel-side fork/exec event source. When neozygisk_kernel.ko lifecycle=1 is loaded,
-/// the monitor reads /proc/soc_info/cpu from its epoll loop and can seize an
-/// init child before it execs. When the module is absent the monitor keeps its polling
+/// the monitor obtains an anonymous event fd via prctl, reads it from its epoll loop, and can
+/// seize an init child before it execs. When the module is absent the monitor keeps its polling
 /// recovery path unchanged.
 class KernelLifecycleHandler : public EventHandler {
 public:

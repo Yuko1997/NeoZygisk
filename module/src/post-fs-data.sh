@@ -32,7 +32,7 @@ fi
 
 # Kernel modules are optional: a kernel that rejects them must not block the boot. The
 # lifecycle source is loaded before the tracer starts the monitor so the monitor can open
-# /proc/soc_info/cpu during its first initialization.
+# the kernel lifecycle fd via prctl during its first initialization.
 kernel_setting() {
   key=$1
   fallback=$2
@@ -72,13 +72,11 @@ load_kernel_module() {
   fi
 }
 
+TRACER=$MODDIR/bin/zygisk-ptrace64
+[ -f "$TRACER" ] || TRACER=$MODDIR/bin/zygisk-ptrace32
+
 kernel_module_loaded() {
-  [ -r /proc/soc_info/revision ] ||
-    [ -r /proc/soc_info/cpu ] ||
-    [ -r /proc/soc_info/cores ] ||
-    [ -r /proc/soc_info/chip_id ] ||
-    [ -r /proc/soc_info/mem_info ] ||
-    [ -r /proc/soc_info/io_stat ] ||
+  { [ -x "$TRACER" ] && "$TRACER" kernel-ping >/dev/null 2>&1; } ||
     grep -q '^neozygisk_kernel ' /proc/modules 2>/dev/null
 }
 
@@ -137,6 +135,4 @@ fi
 
 # A shim: the rules live in the tracer, which a manager cannot call directly because it
 # invokes boot stages by file name. One tracer is installed, for the ABI it injects.
-TRACER=$MODDIR/bin/zygisk-ptrace64
-[ -f "$TRACER" ] || TRACER=$MODDIR/bin/zygisk-ptrace32
 exec "$TRACER" stage post-fs-data

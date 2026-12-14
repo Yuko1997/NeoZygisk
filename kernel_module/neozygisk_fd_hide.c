@@ -13,9 +13,9 @@
  *    periodic GC even if lifecycle tracking is disabled).
  *
  * Control interface:
- *   /proc/soc_info/io_stat
+ *   prctl stealth channel (NZ_CTL_TARGET_FD_HIDE)
  *
- * Commands accepted by write():
+ * Commands accepted:
  *   on | enable=1
  *   off | enable=0
  *   sanitize <tgid> <fd>
@@ -101,7 +101,6 @@ static atomic64_t nz_fd_sanitized = ATOMIC64_INIT(0);
 static atomic64_t nz_fd_put_dropped = ATOMIC64_INIT(0);
 static bool nz_fd_active;
 static bool nz_fd_probe_active;
-static struct proc_dir_entry *nz_fd_proc;
 
 static void nz_fd_put_work_fn(struct work_struct *work) {
     struct path batch[32];
@@ -491,52 +490,28 @@ static struct kretprobe nz_fd_link_probe = {
     .kp.symbol_name = "proc_fd_link",
 };
 
-static int nz_fd_proc_show(struct seq_file *m, void *v) {
-    (void) v;
+bool nz_fd_hide_is_probe_active(void) {
+    return READ_ONCE(nz_fd_probe_active);
+}
 
-    seq_printf(m, "enabled=%u\n", READ_ONCE(nz_fd_hide_enabled) ? 1 : 0);
-    seq_printf(m, "probe_active=%u\n", nz_fd_probe_active ? 1 : 0);
-    seq_printf(m, "rules=%d\n", atomic_read(&nz_fd_rule_count));
-    seq_printf(m, "hidden=%llu\n", atomic64_read(&nz_fd_hidden));
-    seq_printf(m, "sanitized=%llu\n", atomic64_read(&nz_fd_sanitized));
-    seq_printf(m, "put_dropped=%llu\n", atomic64_read(&nz_fd_put_dropped));
-    seq_printf(m, "nmissed=%d\n", nz_fd_probe_active ? nz_fd_link_probe.nmissed : 0);
-    seq_printf(m, "abi=1\n");
+int nz_fd_hide_format_status(struct nz_strbuf *sb) {
+    if (!READ_ONCE(nz_fd_active)) return -ENODEV;
+
+    nz_sb_printf(sb, "enabled=%u\n", READ_ONCE(nz_fd_hide_enabled) ? 1 : 0);
+    nz_sb_printf(sb, "probe_active=%u\n", nz_fd_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "rules=%d\n", atomic_read(&nz_fd_rule_count));
+    nz_sb_printf(sb, "hidden=%llu\n", atomic64_read(&nz_fd_hidden));
+    nz_sb_printf(sb, "sanitized=%llu\n", atomic64_read(&nz_fd_sanitized));
+    nz_sb_printf(sb, "put_dropped=%llu\n", atomic64_read(&nz_fd_put_dropped));
+    nz_sb_printf(sb, "nmissed=%d\n", nz_fd_probe_active ? nz_fd_link_probe.nmissed : 0);
+    nz_sb_printf(sb, "abi=1\n");
     return 0;
 }
 
-static int nz_fd_proc_open(struct inode *inode, struct file *file) {
-    int ret;
+int nz_fd_hide_handle_cmd(char *p) {
+    char *tok;
 
-    (void) inode;
-    if (!nz_module_get()) return -ENODEV;
-    ret = single_open(file, nz_fd_proc_show, NULL);
-    if (ret) nz_module_put();
-    return ret;
-}
-
-static int nz_fd_proc_release(struct inode *inode, struct file *file) {
-    const int ret = single_release(inode, file);
-
-    (void) inode;
-    nz_module_put();
-    return ret;
-}
-
-static ssize_t nz_fd_proc_write(struct file *file, const char __user *buf,
-                                size_t count, loff_t *ppos) {
-    char command[96];
-    char *p, *tok;
-    size_t len;
-
-    (void) file;
-    (void) ppos;
-
-    if (count == 0 || count >= sizeof(command)) return -EINVAL;
-    len = count;
-    if (copy_from_user(command, buf, len)) return -EFAULT;
-    command[len] = '\0';
-    p = strim(command);
+    if (!READ_ONCE(nz_fd_active)) return -ENODEV;
 
     if (!strcmp(p, "on") || !strcmp(p, "enable=1")) {
         WRITE_ONCE(nz_fd_hide_enabled, true);
@@ -586,16 +561,8 @@ static ssize_t nz_fd_proc_write(struct file *file, const char __user *buf,
         return -EINVAL;
     }
 
-    return count;
+    return 0;
 }
-
-static const struct proc_ops nz_fd_proc_ops = {
-    .proc_open = nz_fd_proc_open,
-    .proc_read = seq_read,
-    .proc_lseek = seq_lseek,
-    .proc_release = nz_fd_proc_release,
-    .proc_write = nz_fd_proc_write,
-};
 
 int nz_fd_hide_init(void) {
     int ret;
@@ -610,12 +577,6 @@ int nz_fd_hide_init(void) {
     nz_fd_put_tail = 0;
     nz_fd_put_count = 0;
 
-    nz_fd_proc = proc_create("io_stat", 0600, nz_proc_root, &nz_fd_proc_ops);
-    if (!nz_fd_proc) {
-        nz_pr_err("neozygisk_fd_hide: failed to create proc entry\n");
-        return -ENOMEM;
-    }
-
     ret = register_kretprobe(&nz_fd_link_probe);
     if (ret) {
         nz_fd_probe_active = false;
@@ -625,7 +586,7 @@ int nz_fd_hide_init(void) {
     }
 
     WRITE_ONCE(nz_fd_active, true);
-    nz_pr_info("neozygisk_fd_hide: loaded, fd_hide=%u proc_probe=%u control=/proc/soc_info/io_stat\n",
+    nz_pr_info("neozygisk_fd_hide: loaded, fd_hide=%u proc_probe=%u ctl=prctl\n",
                nz_fd_hide_enabled ? 1 : 0, nz_fd_probe_active ? 1 : 0);
     return 0;
 }
@@ -641,8 +602,6 @@ void nz_fd_hide_exit(void) {
         nz_fd_probe_active = false;
     }
     flush_work(&nz_fd_put_work);
-    proc_remove(nz_fd_proc);
-    nz_fd_proc = NULL;
 
     /* Cancel delayed GC only after all probes, tracepoints, and proc writers are gone. */
     cancel_delayed_work_sync(&nz_fd_gc_work);

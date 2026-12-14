@@ -1,8 +1,7 @@
 // src/hide_ipc.rs
 
 //! Root-side IPC bridge between Zygisk modules and the NeoZygisk kernel
-//! hiding interfaces (`/proc/soc_info/mem_info`, `/proc/soc_info/chip_id`,
-//! and `/proc/soc_info/io_stat`).
+//! hiding interfaces (via the stealth prctl control channel).
 //!
 //! A module requests a hide socket during `preAppSpecialize` (while still in
 //! the zygote SELinux domain). The daemon binds the socket to the caller's
@@ -11,22 +10,17 @@
 //! can retain `hide_fd` across specialization without spawning per-process
 //! daemon threads.
 
+use crate::kernel_ctl;
 use crate::utils::UnixStreamExt;
 use anyhow::{Context, Result};
 use log::{debug, warn};
-use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-
-const VMA_HIDE_PROC: &str = "/proc/soc_info/mem_info";
-const PATH_HIDE_PROC: &str = "/proc/soc_info/chip_id";
-const FD_HIDE_PROC: &str = "/proc/soc_info/io_stat";
 
 const OP_HIDE_VMA_ANON: u8 = 1;
 const OP_HIDE_VMA_REMOVE: u8 = 2;
@@ -75,30 +69,27 @@ enum FrameStatus {
 static REACTOR: Mutex<Option<ReactorHandle>> = Mutex::new(None);
 
 fn available_caps() -> u8 {
+    let Some(mask) = kernel_ctl::ping() else {
+        return 0;
+    };
     let mut caps = 0u8;
-    if Path::new(VMA_HIDE_PROC).exists() {
+    if (mask & kernel_ctl::CAP_VMA_HIDE) != 0 {
         caps |= CAP_VMA_HIDE;
     }
-    if Path::new(PATH_HIDE_PROC).exists() {
+    if (mask & kernel_ctl::CAP_PATH_HIDE) != 0 {
         caps |= CAP_PATH_HIDE;
     }
-    if Path::new(FD_HIDE_PROC).exists() {
+    if (mask & kernel_ctl::CAP_FD_HIDE) != 0 {
         caps |= CAP_FD_HIDE;
     }
     caps
 }
 
-fn write_proc(path: &str, cmd: &str) -> bool {
-    match OpenOptions::new().write(true).open(path) {
-        Ok(mut f) => match f.write_all(cmd.as_bytes()) {
-            Ok(()) => true,
-            Err(e) => {
-                warn!("hide_ipc: write to {} failed: {}", path, e);
-                false
-            }
-        },
+fn write_ctl(target: u32, cmd: &str) -> bool {
+    match kernel_ctl::write_cmd(target, cmd) {
+        Ok(()) => true,
         Err(e) => {
-            warn!("hide_ipc: open {} failed: {}", path, e);
+            warn!("hide_ipc: write_cmd(target={}) failed: {}", target, e);
             false
         }
     }
@@ -148,7 +139,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
                     } else {
                         format!("add {} {:x} {:x} anon {}", pid, start, end, label)
                     };
-                    if write_proc(VMA_HIDE_PROC, &cmd) {
+                    if write_ctl(kernel_ctl::TARGET_VMA_HIDE, &cmd) {
                         STATUS_OK
                     } else {
                         STATUS_ERR
@@ -168,7 +159,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
                 STATUS_ERR
             } else {
                 let cmd = format!("add {} {:x} {:x} hide", pid, start, end);
-                if write_proc(VMA_HIDE_PROC, &cmd) {
+                if write_ctl(kernel_ctl::TARGET_VMA_HIDE, &cmd) {
                     STATUS_OK
                 } else {
                     STATUS_ERR
@@ -186,7 +177,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
                 STATUS_ERR
             } else {
                 let cmd = format!("del {} {:x} {:x}", pid, start, end);
-                if write_proc(VMA_HIDE_PROC, &cmd) {
+                if write_ctl(kernel_ctl::TARGET_VMA_HIDE, &cmd) {
                     STATUS_OK
                 } else {
                     STATUS_ERR
@@ -196,7 +187,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
         }
         OP_CLEAR_VMA => {
             let cmd = format!("clear_pid {}", pid);
-            let reply = if write_proc(VMA_HIDE_PROC, &cmd) {
+            let reply = if write_ctl(kernel_ctl::TARGET_VMA_HIDE, &cmd) {
                 STATUS_OK
             } else {
                 STATUS_ERR
@@ -223,7 +214,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
                         && !path.contains('\0') =>
                 {
                     let cmd = format!("add_path={}", path);
-                    if write_proc(PATH_HIDE_PROC, &cmd) {
+                    if write_ctl(kernel_ctl::TARGET_PATH_HIDE, &cmd) {
                         STATUS_OK
                     } else {
                         STATUS_ERR
@@ -240,7 +231,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
             }
             let fd = u32_le(&buf[1..5]);
             let cmd = format!("add {} {}", pid, fd);
-            let reply = if write_proc(FD_HIDE_PROC, &cmd) {
+            let reply = if write_ctl(kernel_ctl::TARGET_FD_HIDE, &cmd) {
                 STATUS_OK
             } else {
                 STATUS_ERR
@@ -253,7 +244,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
             }
             let fd = u32_le(&buf[1..5]);
             let cmd = format!("sanitize {} {}", pid, fd);
-            let reply = if write_proc(FD_HIDE_PROC, &cmd) {
+            let reply = if write_ctl(kernel_ctl::TARGET_FD_HIDE, &cmd) {
                 STATUS_OK
             } else {
                 STATUS_ERR
@@ -266,7 +257,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
             }
             let fd = u32_le(&buf[1..5]);
             let cmd = format!("del {} {}", pid, fd);
-            let reply = if write_proc(FD_HIDE_PROC, &cmd) {
+            let reply = if write_ctl(kernel_ctl::TARGET_FD_HIDE, &cmd) {
                 STATUS_OK
             } else {
                 STATUS_ERR

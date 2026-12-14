@@ -2,11 +2,13 @@
 
 //! Userspace side of the kernel mount-guard handoff.
 //!
-//! The kernel module publishes `/proc/soc_info/revision`. A loaded module is
+//! The kernel module exposes mount-guard status and commands over the stealth prctl
+//! control channel. A loaded module is
 //! not by itself permission to stop unmounting module mounts in userspace: the current
 //! P1 guard only normalizes propagation, while a future guard can advertise that it also
 //! removes the module mounts. `userspace_cleanup` controls that handoff.
 
+use crate::kernel_ctl;
 use crate::root_impl;
 use log::{debug, info, warn};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub const STATUS_PATH: &str = "/proc/soc_info/revision";
 pub const ENV_OVERRIDE: &str = "NZ_MNT_GUARD_USERSPACE";
 const CONFIG_NAME: &str = "kernel-modules.conf";
 const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
@@ -143,12 +144,12 @@ impl Decision {
 }
 
 pub fn read_status() -> Option<GuardStatus> {
-    let text = fs::read_to_string(STATUS_PATH).ok()?;
+    let text = kernel_ctl::read_status(kernel_ctl::TARGET_MNT_GUARD)?;
     Some(parse_status(&text))
 }
 
 fn write_control(command: &str) -> std::io::Result<()> {
-    fs::write(STATUS_PATH, command)
+    kernel_ctl::write_cmd(kernel_ctl::TARGET_MNT_GUARD, command)
 }
 
 fn parse_package_uids(text: &str) -> Vec<i32> {

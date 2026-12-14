@@ -28,24 +28,25 @@ monitor 正常接收事件，mnt_guard 保持 `takeover=1`。LKM_Neko 延迟加�
 
 ## Proc 接口
 
-### proc 伪装名映射
+### 隐蔽控制通道（prctl + anon_inode）
 
-`neozygisk_kernel.ko` 的运行时 proc 入口统一放在 `/proc/soc_info` 下。这些名字
-故意使用常见 SoC 信息语义；它们不是从设备硬件读取的数据，而是 NeoZygisk 的
-内核接口。后续接手者不要按文件名猜测功能，应以下表为准：
+`neozygisk_kernel.ko` 不在 `/proc`、`/sys`、`/dev` 或 Netlink 创建任何静态节点，而是通过
+`security_task_prctl` kprobe + `TWA_RESUME` `task_work` 提供 root-only 的 `prctl`
+控制面（定义在 `neozygisk_ctl_uapi.h`）：
 
-| proc 路径 | 原路径 | 真实用途 | 访问权限 |
-| --- | --- | --- | --- |
-| `/proc/soc_info/cpu` | `/proc/neozygisk_lifecycle` | lifecycle 事件环形缓冲读取，支持 `poll()`；也接受 `on/off/clear/track/untrack` 控制命令。monitor 通过它接收 fork/exec/exit 事件。 | `0600` |
-| `/proc/soc_info/cores` | `/proc/neozygisk_lifecycle_status` | lifecycle 只读状态，包括事件计数、tracked pid、drop 计数和 ABI 版本。 | `0400` |
-| `/proc/soc_info/chip_id` | `/proc/neozygisk_path_hide` | path_hide 的控制与状态入口：读取统计；写入 `on/off/refresh` 控制隐藏开关和目标路径刷新。 | `0600` |
-| `/proc/soc_info/revision` | `/proc/neozygisk_mnt_guard/status` | mnt_guard 只读状态，包括 `patched/normalize/takeover`、卸载统计和锁审计。zygiskd 启动时读取它决定是否跳过 userspace mount cleanup。 | `0400` |
+| Target (`nz_ctl_target`) | 真实用途 |
+| --- | --- |
+| `NZ_CTL_TARGET_LIFECYCLE` | lifecycle 只读状态查询与 `on/off/clear/track/untrack` 控制；事件流通过 `NZ_CTL_CMD_OPEN_LIFECYCLE` 返回的 `anon_inode` 匿名 FD 读取并接入 `epoll`。 |
+| `NZ_CTL_TARGET_PATH_HIDE` | path_hide 状态查询与 `on/off/refresh/add_path/del_path` 控制。 |
+| `NZ_CTL_TARGET_MNT_GUARD` | mnt_guard 状态查询（`patched/normalize/takeover` 等）与 App Profile `exempt/enforce/clean_pid/policy_ready` 控制。 |
+| `NZ_CTL_TARGET_VMA_HIDE` | vma_hide 状态查询与规则增删控制。 |
+| `NZ_CTL_TARGET_FD_HIDE` | fd_hide 状态查询与规则/peercred 控制。 |
 
-权限均为 root-only。目录 `/proc/soc_info` 由 `neozygisk_kernel.ko` 创建并随模块
-卸载删除；在常驻生命周期下，它到冷重启为止都存在。
+`zygisk-ptrace` 提供了 `kernel-ping` 与 `kernel-status` 子命令，供脚本和 WebUI
+查询内核状态；`zygiskd` 则直接通过 `kernel_ctl`（`prctl`）与内核通信。
 
-`neozygisk_mnt_audit.ko` 是独立调试模块（源码在 `kernel_audit/`），不属于
-`/proc/soc_info` 目录，仍使用自己的 `/proc/neozygisk_mnt_audit` 入口。
+`neozygisk_mnt_audit.ko` 是独立调试模块（源码在 `kernel_audit/`），仍使用自己的
+`/proc/neozygisk_mnt_audit` 入口。
 
 ## 构建
 
@@ -99,9 +100,7 @@ pwsh -NoProfile -File kernel_module/tests/verify_build_manifest.ps1
 
 ```sh
 insmod neozygisk_kernel.ko path_hide=1
-cat /proc/soc_info/chip_id
-echo refresh > /proc/soc_info/chip_id
-echo off > /proc/soc_info/chip_id
+zygisk-ptrace64 kernel-status
 rmmod neozygisk_kernel
 ```
 
@@ -148,15 +147,16 @@ abi=1
 限制：
 
 - 只覆盖 `stat` 家族；`access()`、`readdir` / `getdents64` 不处理。
-- `path_hide=0` 时 feature 不初始化，也不会创建 `/proc/soc_info/chip_id`。
+- `path_hide=0` 时 feature 不初始化，也不注册 VFS 探针。
 - 该模块只改变特定调用者的返回值，不修改文件内容，也不改 SELinux 策略。
 
 ## 生命周期事件
 
 `neozygisk_kernel.ko lifecycle=1` 挂 `sched_process_fork`、`sched_process_exec` 和
-`sched_process_free`，把固定 336 字节的事件写入
-`/proc/soc_info/cpu`。该 proc 文件支持 `poll()`，monitor 会把它加入自己的
-epoll 循环；模块不在时 monitor 安静回退到原有的 250ms / 1s / 10s 轮询恢复。
+`sched_process_free`，把固定 336 字节的事件写入环形缓冲，并通过 `prctl`
+获取的 `anon_inode` 匿名 FD 暴露给用户态。该匿名 FD 支持 `poll()`，monitor
+会把它加入自己的 epoll 循环；模块不在时 monitor 安静回退到原有的
+250ms / 1s / 10s 轮询恢复。
 
 事件 ABI 1：
 
@@ -178,13 +178,13 @@ seq ts_ns pid tgid ppid old_pid uid gid comm parent_comm filename
 
 ```sh
 insmod neozygisk_kernel.ko lifecycle=1 path_hide=1
-cat /proc/soc_info/cores
+zygisk-ptrace64 kernel-status
 rmmod neozygisk_kernel
 ```
 
 同样地，只有 `hide_module=0` 时才能直接 `rmmod`；发布配置需要冷重启。
 
-控制命令写入 `/proc/soc_info/cpu`：
+控制命令通过 `NZ_CTL_CMD_WRITE_CMD`（或向匿名 FD 写入）下发：
 
 ```text
 on
@@ -245,11 +245,7 @@ SIGCHLD 回收。
   `umount_modules`/`allow_su` 决定是否清理。这样既不跨模块调用 KernelSU 的 LKM
   text，也不会让内核绕过 App Profile。
 
-状态口：
-
-```sh
-cat /proc/soc_info/revision
-```
+状态查询（通过 `zygisk-ptrace64 kernel-status` 或 `NZ_CTL_TARGET_MNT_GUARD`）：
 
 主要字段：
 
@@ -392,7 +388,7 @@ insmod neozygisk_kernel.ko lifecycle=0 path_hide=0 mnt_guard=1 normalize=0 \
 
 ### 用户态分工
 
-`zygiskd` 启动时读取 `/proc/soc_info/revision`，并把两项能力通过
+`zygiskd` 启动时通过 `kernel_ctl` 查询 `NZ_CTL_TARGET_MNT_GUARD` 状态，并把两项能力通过
 `GetCapabilities` 传给 loader：
 
 - guard 已加载且 patch 成功：`KERNEL_MNT_GUARD`。
@@ -418,8 +414,8 @@ userspace_cleanup=auto
 `zygiskd` 在启动时读取该值，修改后需要重启设备或重新启动 daemon 才能生效。
 手动联调时也可以用 `NZ_MNT_GUARD_USERSPACE` 环境变量覆盖配置文件。
 
-WebUI 的 “Kernel modules” 卡片新增 “Mount guard” 行，读取
-`/proc/soc_info/revision`，显示 guard 状态以及 `patched`、`normalize`、
+WebUI 的 “Kernel modules” 卡片新增 “Mount guard” 行，通过 `zygisk-ptrace kernel-status`
+读取内核状态，显示 guard 状态以及 `patched`、`normalize`、
 namespace/privatized/failure/residual 计数。
 
 ## 打包
@@ -429,9 +425,9 @@ namespace/privatized/failure/residual 计数。
 `kernel/arm64/`，并自动生成 `.sha256`。安装脚本只在这个文件存在时提取；
 `post-fs-data.sh` 只加载一次运行时模块：
 
-`post-fs-data.sh` 在加载前会检查 `/proc/soc_info/{cpu,cores,chip_id,revision}`
-或 `/proc/modules`。同一启动周期内再次执行时跳过重复 `insmod`，避免隐藏模块
-的 `MODULE_STATE_UNFORMED` 状态让内核加载器等待同名模块完成初始化。
+`post-fs-data.sh` 在加载前会调用 `zygisk-ptrace kernel-ping` 并检查 `/proc/modules`。
+同一启动周期内再次执行时跳过重复 `insmod`，避免隐藏模块的
+`MODULE_STATE_UNFORMED` 状态让内核加载器等待同名模块完成初始化。
 
 1. `neozygisk_kernel.ko lifecycle=1 path_hide=0 mnt_guard=1 hide_module=1`
 2. 启动 monitor（`stage post-fs-data`）

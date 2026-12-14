@@ -340,10 +340,43 @@ cleanup_report run_cleanup_in_namespace(int ns_fd) {
     }
     if (fail_if_requested(STAGE_SETNS, "injected helper setns failure")) return report;
 
-    // Cut the tree off from every external peer group before anything is
-    // enumerated. From here on the namespace cannot be refilled from the
-    // outside.
-    if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+    // Cut all non-root subtrees off from external peer groups before anything is
+    // enumerated. Keeping an already-shared, non-slave root (typically shared:1)
+    // avoids allocating a fresh peer group ID (e.g. shared:86) before vold
+    // mounts user storage, which would otherwise create a master ID gap in apps.
+    const auto pre_scan = scan_mount_info("self");
+    if (!pre_scan.clean()) {
+        report.stage = STAGE_SCAN;
+        set_error(&report, "the mount view of the target could not be read");
+        return report;
+    }
+
+    bool root_already_shared = false;
+    for (const auto &record : pre_scan.records) {
+        if (record.target == "/" &&
+            record.vfs_options.find("shared:") != std::string::npos &&
+            record.vfs_options.find("master:") == std::string::npos) {
+            root_already_shared = true;
+            break;
+        }
+    }
+
+    if (root_already_shared) {
+        for (const auto &record : pre_scan.records) {
+            if (record.target == "/") continue;
+            if (record.vfs_options.find("shared:") == std::string::npos &&
+                record.vfs_options.find("master:") == std::string::npos) {
+                continue;
+            }
+            if (mount(nullptr, record.target.c_str(), nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+                if (errno != ENOENT && errno != EINVAL) {
+                    report.stage = STAGE_PRIVATE;
+                    set_error(&report, "a non-root mount subtree could not be made private");
+                    return report;
+                }
+            }
+        }
+    } else if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
         report.stage = STAGE_PRIVATE;
         set_error(&report, "the mount tree could not be made private");
         return report;
@@ -358,10 +391,18 @@ cleanup_report run_cleanup_in_namespace(int ns_fd) {
     }
 
     const char *propagation_error = nullptr;
-    if (!neozygisk::verify_recursive_private_propagation(baseline.records, &propagation_error)) {
-        report.stage = STAGE_PRIVATE;
-        set_error(&report, propagation_error);
-        return report;
+    if (root_already_shared) {
+        if (!neozygisk::verify_self_contained_propagation(baseline.records, &propagation_error)) {
+            report.stage = STAGE_PRIVATE;
+            set_error(&report, propagation_error);
+            return report;
+        }
+    } else {
+        if (!neozygisk::verify_recursive_private_propagation(baseline.records, &propagation_error)) {
+            report.stage = STAGE_PRIVATE;
+            set_error(&report, propagation_error);
+            return report;
+        }
     }
     report.records_before = static_cast<int32_t>(baseline.records.size());
     if (fail_if_requested(STAGE_SCAN, "injected baseline scan failure")) return report;
@@ -410,10 +451,11 @@ cleanup_report run_cleanup_in_namespace(int ns_fd) {
 
     if (fail_if_requested(STAGE_RESHARE, "injected root reshare failure")) return report;
 
-    // Make the root a self contained peer group. This does not restore any
-    // relation to init, it only gives the namespace the shape of a stock init
-    // managed namespace so that a namespace comparison stays meaningful.
-    if (mount(nullptr, "/", nullptr, MS_SHARED, nullptr) != 0) {
+    // Make the root a self contained peer group only when it was not already
+    // shared (avoiding allocating a new peer group ID between init and vold).
+    if (root_already_shared) {
+        report.reshared = 1;
+    } else if (mount(nullptr, "/", nullptr, MS_SHARED, nullptr) != 0) {
         // Staying private is safe. The namespace observation is informational.
         report.reshared = 0;
     } else {

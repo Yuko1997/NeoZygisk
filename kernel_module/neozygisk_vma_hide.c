@@ -7,9 +7,9 @@
  * or page tables.
  *
  * Control interface:
- *   /proc/soc_info/mem_info
+ *   prctl stealth channel (NZ_CTL_TARGET_VMA_HIDE)
  *
- * Commands accepted by write():
+ * Commands accepted:
  *   on | enable=1
  *   off | enable=0
  *   add <tgid> <start_hex> <end_hex> <anon|hide> [label]
@@ -26,7 +26,6 @@
 #include <linux/mm_types.h>
 #include <linux/module.h>
 #include <linux/pid.h>
-#include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -88,7 +87,6 @@ static atomic64_t nz_vma_hidden = ATOMIC64_INIT(0);
 static bool nz_vma_active;
 static bool nz_vma_probe_active;
 static bool nz_smap_probe_active;
-static struct proc_dir_entry *nz_vma_proc;
 
 static void nz_vma_free_work_fn(struct work_struct *work) {
     LIST_HEAD(local);
@@ -473,54 +471,26 @@ static void nz_vma_clear_all(void) {
     spin_unlock_irqrestore(&nz_vma_lock, flags);
 }
 
-static int nz_vma_proc_show(struct seq_file *m, void *v) {
-    (void) v;
+int nz_vma_hide_format_status(struct nz_strbuf *sb) {
+    if (!READ_ONCE(nz_vma_active)) return -ENODEV;
 
-    seq_printf(m, "enabled=%u\n", READ_ONCE(nz_vma_hide_enabled) ? 1 : 0);
-    seq_printf(m, "probe_active=%u\n", nz_vma_probe_active ? 1 : 0);
-    seq_printf(m, "smap_probe_active=%u\n", nz_smap_probe_active ? 1 : 0);
-    seq_printf(m, "rules=%d\n", atomic_read(&nz_vma_rule_count));
-    seq_printf(m, "spoofed=%llu\n", atomic64_read(&nz_vma_spoofed));
-    seq_printf(m, "hidden=%llu\n", atomic64_read(&nz_vma_hidden));
-    seq_printf(m, "nmissed=%d\n", nz_vma_probe_active ? nz_vma_probe.nmissed : 0);
-    seq_printf(m, "smap_nmissed=%d\n",
-               nz_smap_probe_active ? nz_smap_probe.nmissed : 0);
-    seq_printf(m, "abi=1\n");
+    nz_sb_printf(sb, "enabled=%u\n", READ_ONCE(nz_vma_hide_enabled) ? 1 : 0);
+    nz_sb_printf(sb, "probe_active=%u\n", nz_vma_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "smap_probe_active=%u\n", nz_smap_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "rules=%d\n", atomic_read(&nz_vma_rule_count));
+    nz_sb_printf(sb, "spoofed=%llu\n", atomic64_read(&nz_vma_spoofed));
+    nz_sb_printf(sb, "hidden=%llu\n", atomic64_read(&nz_vma_hidden));
+    nz_sb_printf(sb, "nmissed=%d\n", nz_vma_probe_active ? nz_vma_probe.nmissed : 0);
+    nz_sb_printf(sb, "smap_nmissed=%d\n",
+                 nz_smap_probe_active ? nz_smap_probe.nmissed : 0);
+    nz_sb_printf(sb, "abi=1\n");
     return 0;
 }
 
-static int nz_vma_proc_open(struct inode *inode, struct file *file) {
-    int ret;
+int nz_vma_hide_handle_cmd(char *p) {
+    char *tok;
 
-    (void) inode;
-    if (!nz_module_get()) return -ENODEV;
-    ret = single_open(file, nz_vma_proc_show, NULL);
-    if (ret) nz_module_put();
-    return ret;
-}
-
-static int nz_vma_proc_release(struct inode *inode, struct file *file) {
-    const int ret = single_release(inode, file);
-
-    (void) inode;
-    nz_module_put();
-    return ret;
-}
-
-static ssize_t nz_vma_proc_write(struct file *file, const char __user *buf,
-                                 size_t count, loff_t *ppos) {
-    char command[192];
-    char *p, *tok;
-    size_t len;
-
-    (void) file;
-    (void) ppos;
-
-    if (count == 0 || count >= sizeof(command)) return -EINVAL;
-    len = count;
-    if (copy_from_user(command, buf, len)) return -EFAULT;
-    command[len] = '\0';
-    p = strim(command);
+    if (!READ_ONCE(nz_vma_active)) return -ENODEV;
 
     if (!strcmp(p, "on") || !strcmp(p, "enable=1")) {
         WRITE_ONCE(nz_vma_hide_enabled, true);
@@ -574,16 +544,8 @@ static ssize_t nz_vma_proc_write(struct file *file, const char __user *buf,
         return -EINVAL;
     }
 
-    return count;
+    return 0;
 }
-
-static const struct proc_ops nz_vma_proc_ops = {
-    .proc_open = nz_vma_proc_open,
-    .proc_read = seq_read,
-    .proc_lseek = seq_lseek,
-    .proc_release = nz_vma_proc_release,
-    .proc_write = nz_vma_proc_write,
-};
 
 int nz_vma_hide_init(void) {
     int ret;
@@ -594,18 +556,10 @@ int nz_vma_hide_init(void) {
     INIT_WORK(&nz_vma_free_work, nz_vma_free_work_fn);
     INIT_DELAYED_WORK(&nz_vma_gc_work, nz_vma_gc_work_fn);
 
-    nz_vma_proc = proc_create("mem_info", 0600, nz_proc_root, &nz_vma_proc_ops);
-    if (!nz_vma_proc) {
-        nz_pr_err("neozygisk_vma_hide: failed to create proc entry\n");
-        return -ENOMEM;
-    }
-
     ret = register_kretprobe(&nz_vma_probe);
     if (ret) {
         nz_vma_probe_active = false;
         nz_pr_err("neozygisk_vma_hide: show_map_vma kretprobe failed: %d\n", ret);
-        proc_remove(nz_vma_proc);
-        nz_vma_proc = NULL;
         return ret;
     }
     nz_vma_probe_active = true;
@@ -619,7 +573,7 @@ int nz_vma_hide_init(void) {
     }
 
     WRITE_ONCE(nz_vma_active, true);
-    nz_pr_info("neozygisk_vma_hide: loaded, vma_hide=%u smap_probe=%u control=/proc/soc_info/mem_info\n",
+    nz_pr_info("neozygisk_vma_hide: loaded, vma_hide=%u smap_probe=%u ctl=prctl\n",
                nz_vma_hide_enabled ? 1 : 0, nz_smap_probe_active ? 1 : 0);
     return 0;
 }
@@ -638,8 +592,6 @@ void nz_vma_hide_exit(void) {
         unregister_kretprobe(&nz_vma_probe);
         nz_vma_probe_active = false;
     }
-    proc_remove(nz_vma_proc);
-    nz_vma_proc = NULL;
 
     /* Cancel delayed GC only after all probes, tracepoints, and proc writers are gone. */
     cancel_delayed_work_sync(&nz_vma_gc_work);

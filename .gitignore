@@ -27,6 +27,7 @@ target/
 
 # Docs
 /docs/
+!/docs/KERNEL_HIDE_API.md
 
 # Local verification and emulator artifacts
 .work/
@@ -60,3 +61,4 @@ Thumbs.db
 zygiskd/target/
 AGENTS.md
 skills/kernel-hiding/SKILL.md
+kernel_monitor/DESIGN.md

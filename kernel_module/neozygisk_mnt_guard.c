@@ -242,8 +242,6 @@ static pid_t nz_last_pid;
 static char nz_last_comm[TASK_COMM_LEN];
 static uid_t nz_last_uid;
 static DEFINE_SPINLOCK(nz_last_lock);
-static struct proc_dir_entry *nz_proc_dir;
-static struct proc_dir_entry *nz_proc_status;
 
 static uid_t nz_exempt_uids[NZ_MAX_EXEMPT_UIDS];
 static unsigned int nz_exempt_count;
@@ -908,6 +906,16 @@ static noinline struct mnt_namespace *__nocfi nz_guard_copy_mnt_ns(
     unsigned long flags, struct mnt_namespace *ns,
     struct user_namespace *user_ns, struct fs_struct *new_fs);
 
+static bool nz_verify_patched_insns(const void *addr, const u32 *expected,
+                                    size_t words) {
+    u32 readback[ARRAY_SIZE(nz_orig_insns)];
+
+    if (words == 0 || words > ARRAY_SIZE(readback)) return false;
+    if (copy_from_kernel_nofault(readback, addr, words * sizeof(u32)))
+        return false;
+    return memcmp(readback, expected, words * sizeof(u32)) == 0;
+}
+
 static int nz_install_hook(void) {
     bool b4_possible;
     bool b16_possible = true;
@@ -915,8 +923,11 @@ static int nz_install_hook(void) {
     int i;
     int ret;
 
-    memcpy(nz_orig_insns, (void *) nz_copy_mnt_ns_addr,
-           sizeof(nz_orig_insns));
+    if (copy_from_kernel_nofault(nz_orig_insns, (void *) nz_copy_mnt_ns_addr,
+                                 sizeof(nz_orig_insns))) {
+        nz_pr_err("neozygisk_mnt_guard: cannot read copy_mnt_ns prologue\n");
+        return -EFAULT;
+    }
     nz_orig_insn = nz_orig_insns[0];
     nz_pr_info("neozygisk_mnt_guard: copy_mnt_ns prologue=%#x %#x %#x %#x\n",
                nz_orig_insns[0], nz_orig_insns[1], nz_orig_insns[2],
@@ -953,7 +964,15 @@ static int nz_install_hook(void) {
             ret = nz_write_insns((void *) nz_copy_mnt_ns_addr,
                                  nz_patch_insns, nz_orig_insns,
                                  nz_patch_words);
-            if (ret) {
+            if (ret || !nz_verify_patched_insns((void *) nz_copy_mnt_ns_addr,
+                                                nz_patch_insns,
+                                                nz_patch_words)) {
+                if (!ret) {
+                    nz_pr_err("neozygisk_mnt_guard: 4-byte patch readback mismatch\n");
+                    nz_write_insns((void *) nz_copy_mnt_ns_addr, nz_orig_insns,
+                                   nz_patch_insns, nz_patch_words);
+                    ret = -EFAULT;
+                }
                 nz_call_module_memfree(nz_trampoline);
                 nz_trampoline = NULL;
                 nz_orig_copy = NULL;
@@ -992,7 +1011,14 @@ static int nz_install_hook(void) {
 
     ret = nz_write_insns((void *) nz_copy_mnt_ns_addr, nz_patch_insns,
                          nz_orig_insns, nz_patch_words);
-    if (ret) {
+    if (ret || !nz_verify_patched_insns((void *) nz_copy_mnt_ns_addr,
+                                        nz_patch_insns, nz_patch_words)) {
+        if (!ret) {
+            nz_pr_err("neozygisk_mnt_guard: 16-byte patch readback mismatch\n");
+            nz_write_insns((void *) nz_copy_mnt_ns_addr, nz_orig_insns,
+                           nz_patch_insns, nz_patch_words);
+            ret = -EFAULT;
+        }
         nz_call_module_memfree(nz_trampoline);
         nz_trampoline = NULL;
         nz_orig_copy = NULL;
@@ -1237,9 +1263,16 @@ static unsigned int nz_privatize_and_filter(struct mnt_namespace *ns,
         list_for_each_entry(mnt, &ns->list, mnt_list) {
             if (nz_is_stacked_root_mount(root, mnt)) continue;
 
-            nz_call_change_mnt_propagation(mnt, MS_PRIVATE);
-            privatized++;
-            if ((mnt->mnt.mnt_flags & MNT_SHARED) || mnt->mnt_master)
+            /*
+             * Demote shared mounts to slave (preserving master:X) instead of
+             * MS_PRIVATE so ordinary mounts keep Android's stock propagation
+             * tree while blocking reverse propagation back to init.
+             */
+            if (mnt->mnt.mnt_flags & MNT_SHARED) {
+                nz_call_change_mnt_propagation(mnt, MS_SLAVE);
+                privatized++;
+            }
+            if (mnt->mnt.mnt_flags & MNT_SHARED)
                 atomic64_inc(&nz_residual);
         }
     }
@@ -1253,12 +1286,10 @@ static unsigned int nz_privatize_and_filter(struct mnt_namespace *ns,
             continue;
         }
         /*
-         * In setuid_task_work mode we may run before full-namespace
-         * privatization (e.g. before user storage appeared).  Privatize just
-         * the matched module mount before detaching it so non-module mounts
-         * keep their propagation intact.
+         * Privatize only the matched module mount before detaching it so
+         * non-module mounts keep their master propagation intact.
          */
-        if (privatize_candidates &&
+        if ((privatize || privatize_candidates) &&
             ((mnt->mnt.mnt_flags & MNT_SHARED) || mnt->mnt_master)) {
             nz_call_change_mnt_propagation(mnt, MS_PRIVATE);
         }
@@ -1943,7 +1974,7 @@ static int nz_resolve_symbols(void) {
     return 0;
 }
 
-static int nz_status_show(struct seq_file *m, void *v) {
+int nz_mnt_guard_format_status(struct nz_strbuf *sb) {
     bool unmount_avail = nz_is_unmount_available();
     bool takeover;
     unsigned long flags;
@@ -1952,7 +1983,7 @@ static int nz_status_show(struct seq_file *m, void *v) {
     uid_t last_uid;
     char last_comm[TASK_COMM_LEN];
 
-    (void) v;
+    if (!nz_mnt_guard_enabled) return -ENODEV;
 
     takeover = READ_ONCE(nz_normalize) && unmount_avail && nz_patched &&
                !READ_ONCE(nz_require_private_root);
@@ -1961,25 +1992,25 @@ static int nz_status_show(struct seq_file *m, void *v) {
     exempt_cnt = nz_exempt_count;
     spin_unlock_irqrestore(&nz_exempt_lock, flags);
 
-    seq_printf(m, "state=%s\n",
-               nz_state_error ? "error" : (nz_patched ? "loaded" : "disabled"));
-    seq_printf(m, "enabled=%u\n", nz_mnt_guard_enabled ? 1 : 0);
-    seq_printf(m, "patched=%u\n", nz_patched ? 1 : 0);
-    seq_printf(m, "normalize=%u\n", READ_ONCE(nz_normalize) ? 1 : 0);
-    seq_printf(m, "takeover=%u\n", takeover ? 1 : 0);
-    seq_printf(m, "unmount_available=%u\n", unmount_avail ? 1 : 0);
-    seq_printf(m, "unmount_mode=%s\n", nz_unmount_mode_str());
-    seq_printf(m, "app_profile=%s\n", nz_profile_mode());
-    seq_printf(m, "policy_synced=%u\n", READ_ONCE(nz_policy_synced) ? 1 : 0);
-    seq_printf(m, "exempt_uids=%u\n", exempt_cnt);
-    seq_printf(m, "setuid_probe=%u\n", nz_setuid_probe_active ? 1 : 0);
-    seq_printf(m, "require_private_root=%u\n",
-               READ_ONCE(nz_require_private_root) ? 1 : 0);
-    seq_printf(m, "skip_system_daemons=%u\n",
-               READ_ONCE(nz_skip_system_daemons) ? 1 : 0);
-    seq_printf(m, "patch_mode=%s\n", nz_patch_mode);
-    seq_printf(m, "patch_words=%d\n", nz_patch_words);
-    seq_printf(m, "force_b16=%u\n", nz_force_b16 ? 1 : 0);
+    nz_sb_printf(sb, "state=%s\n",
+                 nz_state_error ? "error" : (nz_patched ? "loaded" : "disabled"));
+    nz_sb_printf(sb, "enabled=%u\n", nz_mnt_guard_enabled ? 1 : 0);
+    nz_sb_printf(sb, "patched=%u\n", nz_patched ? 1 : 0);
+    nz_sb_printf(sb, "normalize=%u\n", READ_ONCE(nz_normalize) ? 1 : 0);
+    nz_sb_printf(sb, "takeover=%u\n", takeover ? 1 : 0);
+    nz_sb_printf(sb, "unmount_available=%u\n", unmount_avail ? 1 : 0);
+    nz_sb_printf(sb, "unmount_mode=%s\n", nz_unmount_mode_str());
+    nz_sb_printf(sb, "app_profile=%s\n", nz_profile_mode());
+    nz_sb_printf(sb, "policy_synced=%u\n", READ_ONCE(nz_policy_synced) ? 1 : 0);
+    nz_sb_printf(sb, "exempt_uids=%u\n", exempt_cnt);
+    nz_sb_printf(sb, "setuid_probe=%u\n", nz_setuid_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "require_private_root=%u\n",
+                 READ_ONCE(nz_require_private_root) ? 1 : 0);
+    nz_sb_printf(sb, "skip_system_daemons=%u\n",
+                 READ_ONCE(nz_skip_system_daemons) ? 1 : 0);
+    nz_sb_printf(sb, "patch_mode=%s\n", nz_patch_mode);
+    nz_sb_printf(sb, "patch_words=%d\n", nz_patch_words);
+    nz_sb_printf(sb, "force_b16=%u\n", nz_force_b16 ? 1 : 0);
 
     spin_lock_irqsave(&nz_last_lock, flags);
     last_pid = nz_last_pid;
@@ -1987,90 +2018,81 @@ static int nz_status_show(struct seq_file *m, void *v) {
     strscpy(last_comm, nz_last_comm, sizeof(last_comm));
     spin_unlock_irqrestore(&nz_last_lock, flags);
 
-    seq_printf(m, "expose_addresses=%u\n", nz_expose_addresses ? 1 : 0);
-    seq_printf(m, "copy_mnt_ns=%s\n",
-               nz_expose_addresses ? "resolved" : "hidden");
-    seq_printf(m, "calls=%llu\n", atomic64_read(&nz_calls));
-    seq_printf(m, "namespaces=%llu\n", atomic64_read(&nz_namespaces));
-    seq_printf(m, "mounts_privatized=%llu\n", atomic64_read(&nz_privatized));
-    seq_printf(m, "normalize_failures=%llu\n",
-               atomic64_read(&nz_normalize_failures));
-    seq_printf(m, "residual_mounts=%llu\n", atomic64_read(&nz_residual));
-    seq_printf(m, "mounts_removed=%llu\n", atomic64_read(&nz_mounts_removed));
-    seq_printf(m, "unmount_failures=%llu\n",
-               atomic64_read(&nz_unmount_failures));
-    seq_printf(m, "unmount_shared_skips=%llu\n",
-               atomic64_read(&nz_unmount_shared_skips));
-    seq_printf(m, "unmount_root_skips=%llu\n",
-               atomic64_read(&nz_unmount_root_skips));
-    seq_printf(m, "unmount_locked_skips=%llu\n",
-               atomic64_read(&nz_unmount_locked_skips));
-    seq_printf(m, "unmount_overflow=%llu\n",
-               atomic64_read(&nz_unmount_overflow));
-    seq_printf(m, "dpath_failures=%llu\n", atomic64_read(&nz_dpath_failures));
-    seq_printf(m, "unmount_passes=%llu\n", atomic64_read(&nz_unmount_passes));
-    seq_printf(m, "skipped_atomic=%llu\n", atomic64_read(&nz_skipped_atomic));
-    seq_printf(m, "skipped_system_daemons=%llu\n",
-               atomic64_read(&nz_skipped_system_daemons));
-    seq_printf(m, "setuid_unmounted=%llu\n",
-               atomic64_read(&nz_setuid_unmounted));
-    seq_printf(m, "setuid_exempt_skips=%llu\n",
-               atomic64_read(&nz_setuid_exempt_skips));
-    seq_printf(m, "setuid_initns_skips=%llu\n",
-               atomic64_read(&nz_setuid_initns_skips));
-    seq_printf(m, "setuid_tw_failures=%llu\n",
-               atomic64_read(&nz_setuid_tw_failures));
-    seq_printf(m, "clean_pid_calls=%llu\n",
-               atomic64_read(&nz_clean_pid_calls));
-    seq_printf(m, "last_root_shared=%u\n",
-               READ_ONCE(nz_last_root_shared) ? 1 : 0);
-    seq_printf(m, "skipped_no_storage=%llu\n",
-               atomic64_read(&nz_skipped_no_storage));
-    seq_printf(m, "pending_namespaces=%llu\n",
-               atomic64_read(&nz_pending_namespaces));
-    seq_printf(m, "pending_overflow=%llu\n",
-               atomic64_read(&nz_pending_overflow));
-    seq_printf(m, "deferred_normalized=%llu\n",
-               atomic64_read(&nz_deferred_normalized));
-    seq_printf(m, "deferred_timeouts=%llu\n",
-               atomic64_read(&nz_deferred_timeouts));
-    seq_printf(m, "deferred_dropped=%llu\n",
-               atomic64_read(&nz_deferred_dropped));
-    seq_printf(m, "inflight=%d\n", atomic_read(&nz_inflight));
-    seq_printf(m, "tw_inflight=%d\n", atomic_read(&nz_tw_inflight));
-    seq_printf(m, "last_errno=%d\n", atomic_read(&nz_last_errno));
-    seq_printf(m, "last_pid=%d\n", last_pid);
-    seq_printf(m, "last_comm=%s\n", last_comm);
-    seq_printf(m, "last_uid=%u\n", last_uid);
-    seq_printf(m, "lock_audit=%u\n", READ_ONCE(nz_lock_audit) ? 1 : 0);
-    seq_printf(m, "lock_checks=%llu\n", atomic64_read(&nz_lock_checks));
-    seq_printf(m, "lock_namespace_sem_held=%llu\n",
-               atomic64_read(&nz_lock_namespace_sem_held));
-    seq_printf(m, "lock_namespace_sem_self_held=%llu\n",
-               atomic64_read(&nz_lock_namespace_sem_self_held));
-    seq_printf(m, "lock_namespace_sem_other_held=%llu\n",
-               atomic64_read(&nz_lock_namespace_sem_other_held));
-    seq_printf(m, "lock_mount_hash_held=%llu\n",
-               atomic64_read(&nz_lock_mount_hash_held));
-    seq_printf(m, "lock_last_phase=%d\n", atomic_read(&nz_lock_last_phase));
-    seq_printf(m, "abi=%u\n", NZ_GUARD_ABI);
+    nz_sb_printf(sb, "expose_addresses=%u\n", nz_expose_addresses ? 1 : 0);
+    nz_sb_printf(sb, "copy_mnt_ns=%s\n",
+                 nz_expose_addresses ? "resolved" : "hidden");
+    nz_sb_printf(sb, "calls=%llu\n", atomic64_read(&nz_calls));
+    nz_sb_printf(sb, "namespaces=%llu\n", atomic64_read(&nz_namespaces));
+    nz_sb_printf(sb, "mounts_privatized=%llu\n", atomic64_read(&nz_privatized));
+    nz_sb_printf(sb, "normalize_failures=%llu\n",
+                 atomic64_read(&nz_normalize_failures));
+    nz_sb_printf(sb, "residual_mounts=%llu\n", atomic64_read(&nz_residual));
+    nz_sb_printf(sb, "mounts_removed=%llu\n", atomic64_read(&nz_mounts_removed));
+    nz_sb_printf(sb, "unmount_failures=%llu\n",
+                 atomic64_read(&nz_unmount_failures));
+    nz_sb_printf(sb, "unmount_shared_skips=%llu\n",
+                 atomic64_read(&nz_unmount_shared_skips));
+    nz_sb_printf(sb, "unmount_root_skips=%llu\n",
+                 atomic64_read(&nz_unmount_root_skips));
+    nz_sb_printf(sb, "unmount_locked_skips=%llu\n",
+                 atomic64_read(&nz_unmount_locked_skips));
+    nz_sb_printf(sb, "unmount_overflow=%llu\n",
+                 atomic64_read(&nz_unmount_overflow));
+    nz_sb_printf(sb, "dpath_failures=%llu\n", atomic64_read(&nz_dpath_failures));
+    nz_sb_printf(sb, "unmount_passes=%llu\n", atomic64_read(&nz_unmount_passes));
+    nz_sb_printf(sb, "skipped_atomic=%llu\n", atomic64_read(&nz_skipped_atomic));
+    nz_sb_printf(sb, "skipped_system_daemons=%llu\n",
+                 atomic64_read(&nz_skipped_system_daemons));
+    nz_sb_printf(sb, "setuid_unmounted=%llu\n",
+                 atomic64_read(&nz_setuid_unmounted));
+    nz_sb_printf(sb, "setuid_exempt_skips=%llu\n",
+                 atomic64_read(&nz_setuid_exempt_skips));
+    nz_sb_printf(sb, "setuid_initns_skips=%llu\n",
+                 atomic64_read(&nz_setuid_initns_skips));
+    nz_sb_printf(sb, "setuid_tw_failures=%llu\n",
+                 atomic64_read(&nz_setuid_tw_failures));
+    nz_sb_printf(sb, "clean_pid_calls=%llu\n",
+                 atomic64_read(&nz_clean_pid_calls));
+    nz_sb_printf(sb, "last_root_shared=%u\n",
+                 READ_ONCE(nz_last_root_shared) ? 1 : 0);
+    nz_sb_printf(sb, "skipped_no_storage=%llu\n",
+                 atomic64_read(&nz_skipped_no_storage));
+    nz_sb_printf(sb, "pending_namespaces=%llu\n",
+                 atomic64_read(&nz_pending_namespaces));
+    nz_sb_printf(sb, "pending_overflow=%llu\n",
+                 atomic64_read(&nz_pending_overflow));
+    nz_sb_printf(sb, "deferred_normalized=%llu\n",
+                 atomic64_read(&nz_deferred_normalized));
+    nz_sb_printf(sb, "deferred_timeouts=%llu\n",
+                 atomic64_read(&nz_deferred_timeouts));
+    nz_sb_printf(sb, "deferred_dropped=%llu\n",
+                 atomic64_read(&nz_deferred_dropped));
+    nz_sb_printf(sb, "inflight=%d\n", atomic_read(&nz_inflight));
+    nz_sb_printf(sb, "tw_inflight=%d\n", atomic_read(&nz_tw_inflight));
+    nz_sb_printf(sb, "last_errno=%d\n", atomic_read(&nz_last_errno));
+    nz_sb_printf(sb, "last_pid=%d\n", last_pid);
+    nz_sb_printf(sb, "last_comm=%s\n", last_comm);
+    nz_sb_printf(sb, "last_uid=%u\n", last_uid);
+    nz_sb_printf(sb, "lock_audit=%u\n", READ_ONCE(nz_lock_audit) ? 1 : 0);
+    nz_sb_printf(sb, "lock_checks=%llu\n", atomic64_read(&nz_lock_checks));
+    nz_sb_printf(sb, "lock_namespace_sem_held=%llu\n",
+                 atomic64_read(&nz_lock_namespace_sem_held));
+    nz_sb_printf(sb, "lock_namespace_sem_self_held=%llu\n",
+                 atomic64_read(&nz_lock_namespace_sem_self_held));
+    nz_sb_printf(sb, "lock_namespace_sem_other_held=%llu\n",
+                 atomic64_read(&nz_lock_namespace_sem_other_held));
+    nz_sb_printf(sb, "lock_mount_hash_held=%llu\n",
+                 atomic64_read(&nz_lock_mount_hash_held));
+    nz_sb_printf(sb, "lock_last_phase=%d\n", atomic_read(&nz_lock_last_phase));
+    nz_sb_printf(sb, "abi=%u\n", NZ_GUARD_ABI);
     return 0;
 }
 
-static ssize_t nz_status_write(struct file *file, const char __user *buf,
-                               size_t count, loff_t *ppos) {
-    char command[64];
-    char *cmd;
+int nz_mnt_guard_handle_cmd(char *cmd) {
     unsigned int uid_val;
     int ret;
 
-    (void) file;
-    (void) ppos;
-
-    if (count >= sizeof(command)) return -EINVAL;
-    if (copy_from_user(command, buf, count)) return -EFAULT;
-    command[count] = '\0';
-    cmd = strim(command);
+    if (!nz_mnt_guard_enabled) return -ENODEV;
 
     if (!strncmp(cmd, "exempt ", 7)) {
         if (kstrtouint(cmd + 7, 10, &uid_val)) return -EINVAL;
@@ -2096,43 +2118,6 @@ static ssize_t nz_status_write(struct file *file, const char __user *buf,
         return -EINVAL;
     }
 
-    return count;
-}
-
-static int nz_status_open(struct inode *inode, struct file *file) {
-    int ret;
-
-    if (!nz_module_get()) return -ENODEV;
-    ret = single_open(file, nz_status_show, NULL);
-    if (ret) nz_module_put();
-    return ret;
-}
-
-static int nz_status_release(struct inode *inode, struct file *file) {
-    const int ret = single_release(inode, file);
-
-    nz_module_put();
-    return ret;
-}
-
-static const struct proc_ops nz_status_ops = {
-    .proc_open = nz_status_open,
-    .proc_read = seq_read,
-    .proc_write = nz_status_write,
-    .proc_lseek = seq_lseek,
-    .proc_release = nz_status_release,
-};
-
-static int nz_create_proc(void) {
-    nz_proc_dir = nz_proc_root;
-    if (!nz_proc_dir) return -ENOMEM;
-
-    nz_proc_status = proc_create("revision", 0600, nz_proc_dir, &nz_status_ops);
-    if (!nz_proc_status) {
-        nz_pr_err("neozygisk_mnt_guard: cannot create revision proc entry\n");
-        nz_proc_dir = NULL;
-        return -ENOMEM;
-    }
     return 0;
 }
 
@@ -2142,12 +2127,6 @@ int nz_mnt_guard_init(void) {
     if (!nz_mnt_guard_enabled) {
         nz_pr_info("neozygisk_mnt_guard: disabled\n");
         return 0;
-    }
-
-    ret = nz_create_proc();
-    if (ret) {
-        nz_state_error = true;
-        return ret;
     }
 
     INIT_DELAYED_WORK(&nz_pending_work, nz_pending_work_fn);
@@ -2254,16 +2233,13 @@ void nz_mnt_guard_exit(void) {
     }
     nz_flush_pending_ns();
 
-    /* 6. Free trampoline and proc status entry. */
+    /* 6. Free trampoline. */
     if (nz_trampoline) {
         nz_call_module_memfree(nz_trampoline);
         nz_trampoline = NULL;
         nz_orig_copy = NULL;
     }
 
-    if (nz_proc_status) proc_remove(nz_proc_status);
-    nz_proc_status = NULL;
-    nz_proc_dir = NULL;
     nz_active = false;
     nz_pr_info("neozygisk_mnt_guard: unloaded\n");
 }

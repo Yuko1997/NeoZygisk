@@ -17,8 +17,8 @@
 #include <linux/kprobes.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/proc_fs.h>
 
+#include "neozygisk_ctl_uapi.h"
 #include "neozygisk_kernel.h"
 
 typedef unsigned long (*nz_kallsyms_fn)(const char *name);
@@ -34,7 +34,17 @@ static nz_kallsyms_fn nz_kallsyms_fn_ptr;
 static bool nz_kallsyms_probed;
 static DEFINE_MUTEX(nz_kallsyms_lock);
 
-struct proc_dir_entry *nz_proc_root;
+u32 nz_feature_caps(void) {
+    u32 caps = 0;
+
+    if (READ_ONCE(nz_lifecycle_active)) caps |= NZ_CTL_CAP_LIFECYCLE;
+    if (READ_ONCE(nz_path_hide_active)) caps |= NZ_CTL_CAP_PATH_HIDE;
+    if (READ_ONCE(nz_mnt_guard_active)) caps |= NZ_CTL_CAP_MNT_GUARD;
+    if (READ_ONCE(nz_vma_hide_active)) caps |= NZ_CTL_CAP_VMA_HIDE;
+    if (READ_ONCE(nz_fd_hide_active) && nz_fd_hide_is_probe_active())
+        caps |= NZ_CTL_CAP_FD_HIDE;
+    return caps;
+}
 
 module_param_named(hide_module, nz_hide_module_enabled, bool, 0400);
 MODULE_PARM_DESC(hide_module,
@@ -82,9 +92,6 @@ unsigned long nz_kallsyms_lookup(const char *name) {
 static int __init nz_kernel_init(void) {
     bool any = false;
     int ret = -EINVAL;
-
-    nz_proc_root = proc_mkdir_mode(NZ_PROC_ROOT, 0500, NULL);
-    if (!nz_proc_root) return -ENOMEM;
 
     if (nz_lifecycle_enabled) {
         ret = nz_lifecycle_init();
@@ -158,6 +165,11 @@ static int __init nz_kernel_init(void) {
                nz_lifecycle_active ? 1 : 0, nz_path_hide_active ? 1 : 0,
                nz_mnt_guard_active ? 1 : 0, nz_vma_hide_active ? 1 : 0,
                nz_fd_hide_active ? 1 : 0);
+    ret = nz_ctl_init();
+    if (ret) {
+        nz_pr_err("neozygisk_kernel: ctl init failed: %d\n", ret);
+        goto err_rollback;
+    }
     if (nz_hide_module_enabled) {
         ret = nz_module_hide_prepare();
         if (ret) {
@@ -169,14 +181,13 @@ static int __init nz_kernel_init(void) {
 
 err_rollback:
     nz_module_hide_exit();
+    nz_ctl_exit();
     /* Unregister tracepoints before tearing down exit-hooked hide workqueues. */
     if (nz_lifecycle_active) nz_lifecycle_exit();
     if (nz_fd_hide_active) nz_fd_hide_exit();
     if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
-    proc_remove(nz_proc_root);
-    nz_proc_root = NULL;
 
     nz_fd_hide_active = false;
     nz_vma_hide_active = false;
@@ -193,14 +204,13 @@ static void __exit nz_kernel_exit(void) {
      * still be removed even though the feature never became active.
      */
     nz_module_hide_exit();
+    nz_ctl_exit();
     /* Unregister tracepoints before tearing down exit-hooked hide workqueues. */
     if (nz_lifecycle_active) nz_lifecycle_exit();
     if (nz_fd_hide_active) nz_fd_hide_exit();
     if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
-    if (nz_proc_root) proc_remove(nz_proc_root);
-    nz_proc_root = NULL;
 
     nz_fd_hide_active = false;
     nz_vma_hide_active = false;

@@ -215,12 +215,10 @@ test("kernel module status is parsed", () => {
   assert.equal(parsed.loaded.has("neozygisk_path_hide"), true);
 });
 
-test("kernel status command reads the optional proc entries", () => {
+test("kernel status command queries the tracer stealth channel", () => {
   const { context } = loadScript("script.js");
   const command = context.unifiedStatusCommand();
-  assert.match(command, /\/proc\/soc_info\/cores/);
-  assert.match(command, /\/proc\/soc_info\/chip_id/);
-  assert.match(command, /\/proc\/soc_info\/revision/);
+  assert.match(command, /"\$tracer" kernel-status/);
 });
 
 test("the UI exposes a mount guard status row", () => {

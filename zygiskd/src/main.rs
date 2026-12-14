@@ -80,6 +80,7 @@ mod companion;
 mod constants;
 mod dl;
 mod hide_ipc;
+mod kernel_ctl;
 mod mount;
 mod mount_guard;
 mod root_impl;

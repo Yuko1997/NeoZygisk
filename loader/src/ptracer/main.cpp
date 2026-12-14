@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "daemon.hpp"  // For GetTmpPath
+#include "kernel_ctl.hpp"
 #include "logging.hpp"
 #include "monitor.hpp"
 #include "stage.hpp"
@@ -169,6 +170,8 @@ static int handle_monitor();
 static int handle_trace(int argc, char **argv);
 static int handle_ctl(int argc, char **argv);
 static int handle_stage(int argc, char **argv);
+static int handle_kernel_ping();
+static int handle_kernel_status();
 static int handle_version();
 
 // Global variable so our signal handler knows which PID to rescue. sig_atomic_t because
@@ -220,6 +223,10 @@ int main(int argc, char **argv) {
             return print_raw_status();
         }
         return print_status();
+    } else if (command == "kernel-ping"sv) {
+        return handle_kernel_ping();
+    } else if (command == "kernel-status"sv) {
+        return handle_kernel_status();
     } else if (command == "help"sv || command == "-h"sv || command == "--help"sv) {
         print_usage(argv[0]);
         return EXIT_SUCCESS;
@@ -251,6 +258,8 @@ static void print_usage(const char *tool_name) {
             "                               --spawn, --standalone or --system_server.\n"
             "                               Add --refresh-modules to rebuild the daemon's\n"
             "                               snapshot before attaching, and optionally -i\n"
+            "  kernel-ping                  check whether the kernel ctl channel is active\n"
+            "  kernel-status                print kernel module status via the ctl channel\n"
             "  version                      print the version\n"
             "  help                         print this text\n"
             "\n"
@@ -464,6 +473,28 @@ static int handle_stage(int argc, char **argv) {
     }
 
     return run_stage(stage, options);
+}
+
+static int handle_kernel_ping() {
+    uint32_t caps = 0;
+    return kernel_ctl::ping(&caps) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int handle_kernel_status() {
+    std::string out;
+    if (kernel_ctl::read_status(NZ_CTL_TARGET_LIFECYCLE, out)) {
+        printf("lifecycle:\n%s", out.c_str());
+        if (out.empty() || out.back() != '\n') putchar('\n');
+    }
+    if (kernel_ctl::read_status(NZ_CTL_TARGET_PATH_HIDE, out)) {
+        printf("path_hide:\n%s", out.c_str());
+        if (out.empty() || out.back() != '\n') putchar('\n');
+    }
+    if (kernel_ctl::read_status(NZ_CTL_TARGET_MNT_GUARD, out)) {
+        printf("mnt_guard:\n%s", out.c_str());
+        if (out.empty() || out.back() != '\n') putchar('\n');
+    }
+    return EXIT_SUCCESS;
 }
 
 static int handle_version() {

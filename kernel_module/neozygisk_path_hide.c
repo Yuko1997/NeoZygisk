@@ -12,9 +12,9 @@
  *      blocks path traversal into /target/<subpath> with -ENOENT.
  *
  * Control interface:
- *   /proc/soc_info/chip_id
+ *   prctl stealth channel (NZ_CTL_TARGET_PATH_HIDE)
  *
- * Commands accepted by write():
+ * Commands accepted:
  *   on | enable=1
  *   off | enable=0
  *   refresh
@@ -97,7 +97,6 @@ static struct delayed_work nz_resolve_work;
 static unsigned int nz_resolve_retries;
 static atomic_t nz_auto_refresh_queued = ATOMIC_INIT(0);
 
-static struct proc_dir_entry *nz_proc;
 static bool nz_path_hide_active;
 static bool nz_perm_probe_active;
 static atomic64_t nz_hidden = ATOMIC64_INIT(0);
@@ -488,11 +487,11 @@ static struct kretprobe nz_perm_probe = {
     .kp.symbol_name = "inode_permission",
 };
 
-static int nz_proc_show(struct seq_file *m, void *v) {
+int nz_path_hide_format_status(struct nz_strbuf *sb) {
     struct path *target;
     bool resolved;
 
-    (void) v;
+    if (!READ_ONCE(nz_path_hide_active)) return -ENODEV;
 
     rcu_read_lock();
     target = nz_target_get();
@@ -500,59 +499,31 @@ static int nz_proc_show(struct seq_file *m, void *v) {
                !d_unhashed(target->dentry);
     rcu_read_unlock();
 
-    seq_printf(m, "state=%s\n", resolved ? "resolved" : "waiting");
-    seq_printf(m, "enabled=%u\n", READ_ONCE(nz_path_hide_enabled) ? 1 : 0);
-    seq_printf(m, "path=%s\n", nz_target_path);
-    seq_printf(m, "resolved=%u\n", resolved ? 1 : 0);
-    seq_printf(m, "perm_active=%u\n", nz_perm_probe_active ? 1 : 0);
-    seq_printf(m, "hidden=%llu\n", atomic64_read(&nz_hidden));
-    seq_printf(m, "perm_hidden=%llu\n", atomic64_read(&nz_perm_hidden));
-    seq_printf(m, "allowed=%llu\n", atomic64_read(&nz_allowed));
-    seq_printf(m, "errors=%llu\n", atomic64_read(&nz_errors));
-    seq_printf(m, "nmissed=%d\n", nz_stat_probe.nmissed);
-    seq_printf(m, "perm_nmissed=%d\n",
-               nz_perm_probe_active ? nz_perm_probe.nmissed : 0);
-    seq_printf(m, "refresh_failures=%llu\n",
-               atomic64_read(&nz_refresh_failures));
-    seq_printf(m, "last_errno=%d\n", atomic_read(&nz_last_errno));
-    seq_printf(m, "min_uid=%u\n", READ_ONCE(nz_hide_min_uid));
-    seq_printf(m, "extra_paths=%d\n", atomic_read(&nz_extra_count));
-    seq_printf(m, "abi=1\n");
+    nz_sb_printf(sb, "state=%s\n", resolved ? "resolved" : "waiting");
+    nz_sb_printf(sb, "enabled=%u\n", READ_ONCE(nz_path_hide_enabled) ? 1 : 0);
+    nz_sb_printf(sb, "path=%s\n", nz_target_path);
+    nz_sb_printf(sb, "resolved=%u\n", resolved ? 1 : 0);
+    nz_sb_printf(sb, "perm_active=%u\n", nz_perm_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "hidden=%llu\n", atomic64_read(&nz_hidden));
+    nz_sb_printf(sb, "perm_hidden=%llu\n", atomic64_read(&nz_perm_hidden));
+    nz_sb_printf(sb, "allowed=%llu\n", atomic64_read(&nz_allowed));
+    nz_sb_printf(sb, "errors=%llu\n", atomic64_read(&nz_errors));
+    nz_sb_printf(sb, "nmissed=%d\n", nz_stat_probe.nmissed);
+    nz_sb_printf(sb, "perm_nmissed=%d\n",
+                 nz_perm_probe_active ? nz_perm_probe.nmissed : 0);
+    nz_sb_printf(sb, "refresh_failures=%llu\n",
+                 atomic64_read(&nz_refresh_failures));
+    nz_sb_printf(sb, "last_errno=%d\n", atomic_read(&nz_last_errno));
+    nz_sb_printf(sb, "min_uid=%u\n", READ_ONCE(nz_hide_min_uid));
+    nz_sb_printf(sb, "extra_paths=%d\n", atomic_read(&nz_extra_count));
+    nz_sb_printf(sb, "abi=1\n");
     return 0;
 }
 
-static int nz_proc_open(struct inode *inode, struct file *file) {
-    int ret;
-
-    if (!nz_module_get()) return -ENODEV;
-    ret = single_open(file, nz_proc_show, NULL);
-    if (ret) nz_module_put();
-    return ret;
-}
-
-static int nz_proc_release(struct inode *inode, struct file *file) {
-    const int ret = single_release(inode, file);
-
-    nz_module_put();
-    return ret;
-}
-
-static ssize_t nz_proc_write(struct file *file, const char __user *buf,
-                             size_t count, loff_t *ppos) {
-    char command[300];
-    char *cmd;
-    size_t len;
+int nz_path_hide_handle_cmd(char *cmd) {
     unsigned int uid_val;
 
-    (void) file;
-    (void) ppos;
-
-    if (count == 0 || count >= sizeof(command)) return -EINVAL;
-
-    len = count;
-    if (copy_from_user(command, buf, len)) return -EFAULT;
-    command[len] = '\0';
-    cmd = strim(command);
+    if (!READ_ONCE(nz_path_hide_active)) return -ENODEV;
 
     if (!strcmp(cmd, "on") || !strcmp(cmd, "enable=1")) {
         WRITE_ONCE(nz_path_hide_enabled, true);
@@ -585,16 +556,8 @@ static ssize_t nz_proc_write(struct file *file, const char __user *buf,
         return -EINVAL;
     }
 
-    return count;
+    return 0;
 }
-
-static const struct proc_ops nz_proc_ops = {
-    .proc_open = nz_proc_open,
-    .proc_read = seq_read,
-    .proc_lseek = seq_lseek,
-    .proc_release = nz_proc_release,
-    .proc_write = nz_proc_write,
-};
 
 int nz_path_hide_init(void) {
     size_t len;
@@ -609,18 +572,10 @@ int nz_path_hide_init(void) {
     INIT_DELAYED_WORK(&nz_resolve_work, nz_resolve_work_fn);
     INIT_WORK(&nz_extra_free_work, nz_extra_free_work_fn);
 
-    nz_proc = proc_create("chip_id", 0600, nz_proc_root, &nz_proc_ops);
-    if (!nz_proc) {
-        nz_pr_err("neozygisk_path_hide: failed to create proc entry\n");
-        return -ENOMEM;
-    }
-
     ret = register_kretprobe(&nz_stat_probe);
     if (ret) {
         nz_pr_err("neozygisk_path_hide: vfs_getattr kretprobe failed: %d\n",
                   ret);
-        proc_remove(nz_proc);
-        nz_proc = NULL;
         return ret;
     }
 
@@ -642,7 +597,7 @@ int nz_path_hide_init(void) {
 
     nz_path_hide_active = true;
     nz_pr_info("neozygisk_path_hide: loaded, path_hide=%u perm=%u min_uid=%u "
-               "control=/proc/soc_info/chip_id\n",
+               "ctl=prctl\n",
                nz_path_hide_enabled ? 1 : 0, nz_perm_probe_active ? 1 : 0,
                READ_ONCE(nz_hide_min_uid));
     return 0;
@@ -661,8 +616,6 @@ void nz_path_hide_exit(void) {
         nz_perm_probe_active = false;
     }
     unregister_kretprobe(&nz_stat_probe);
-    proc_remove(nz_proc);
-    nz_proc = NULL;
 
     /* Cancel only after probes and proc writers are gone so it cannot re-arm. */
     cancel_delayed_work_sync(&nz_resolve_work);

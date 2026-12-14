@@ -7,13 +7,12 @@
 #include <cstdio>
 #include <cstring>
 
+#include "kernel_ctl.hpp"
 #include "logging.hpp"
 #include "monitor.hpp"
 #include "neozygisk_lifecycle_uapi.h"
 
 namespace {
-
-constexpr const char kEventPath[] = "/proc/soc_info/cpu";
 
 static_assert(sizeof(nz_lifecycle_event) == NZ_LIFECYCLE_EVENT_SIZE,
               "kernel lifecycle event ABI size mismatch");
@@ -25,14 +24,14 @@ KernelLifecycleHandler::~KernelLifecycleHandler() {
 }
 
 bool KernelLifecycleHandler::Init() {
-    fd_ = open(kEventPath, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    fd_ = kernel_ctl::open_lifecycle();
     if (fd_ == -1) {
         // Absence is the normal case until the optional module is loaded. Do not turn it
         // into a monitor failure: the poll-based recovery path is still the fallback.
         if (errno == ENOENT || errno == EACCES || errno == ENODEV) {
             LOGI("kernel lifecycle event source is unavailable; keeping polling recovery");
         } else {
-            PLOGE("open %s", kEventPath);
+            PLOGE("open kernel lifecycle fd");
         }
         return true;
     }

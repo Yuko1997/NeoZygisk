@@ -15,6 +15,7 @@
  * diagnostics on unusual boot chains.
  */
 
+#include <linux/anon_inodes.h>
 #include <linux/atomic.h>
 #include <linux/binfmts.h>
 #include <linux/cred.h>
@@ -28,11 +29,9 @@
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/poll.h>
-#include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/task.h>
-#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -70,8 +69,6 @@ static struct tracepoint *nz_exec_tp;
 static struct tracepoint *nz_exit_tp;
 static bool nz_exit_uses_process_exit;
 
-static struct proc_dir_entry *nz_event_proc;
-static struct proc_dir_entry *nz_status_proc;
 static bool nz_lifecycle_active;
 
 static atomic64_t nz_fork_events = ATOMIC64_INIT(0);
@@ -357,15 +354,6 @@ static void nz_unregister(struct tracepoint **slot, void *probe) {
 
 static bool nz_has_events(void) { return READ_ONCE(nz_count) != 0; }
 
-static int nz_event_open(struct inode *inode, struct file *file) {
-    int ret;
-
-    if (!nz_module_get()) return -ENODEV;
-    ret = nonseekable_open(inode, file);
-    if (ret) nz_module_put();
-    return ret;
-}
-
 static int nz_event_release(struct inode *inode, struct file *file) {
     (void) inode;
     (void) file;
@@ -461,23 +449,9 @@ static int nz_track_pid_command(pid_t pid) {
     return 0;
 }
 
-static ssize_t nz_event_write(struct file *file, const char __user *buffer,
-                              size_t length, loff_t *offset) {
-    char command[64];
-    char *cmd;
+int nz_lifecycle_handle_cmd(char *cmd) {
     pid_t pid;
-    size_t copied;
     int ret;
-
-    (void) file;
-    (void) offset;
-
-    if (length >= sizeof(command)) return -EINVAL;
-
-    copied = length;
-    if (copy_from_user(command, buffer, copied)) return -EFAULT;
-    command[copied] = '\0';
-    cmd = strim(command);
 
     if (!strcmp(cmd, "on")) {
         WRITE_ONCE(nz_lifecycle_enabled, true);
@@ -502,26 +476,55 @@ static ssize_t nz_event_write(struct file *file, const char __user *buffer,
         return -EINVAL;
     }
 
-    return length;
+    return 0;
 }
 
-static const struct proc_ops nz_event_ops = {
-    .proc_open = nz_event_open,
-    .proc_read = nz_event_read,
-    .proc_write = nz_event_write,
-    .proc_lseek = no_llseek,
-    .proc_poll = nz_event_poll,
-    .proc_release = nz_event_release,
+static ssize_t nz_event_write(struct file *file, const char __user *buffer,
+                              size_t length, loff_t *offset) {
+    char command[64];
+    size_t copied;
+    int ret;
+
+    (void) file;
+    (void) offset;
+
+    if (length >= sizeof(command)) return -EINVAL;
+
+    copied = length;
+    if (copy_from_user(command, buffer, copied)) return -EFAULT;
+    command[copied] = '\0';
+
+    ret = nz_lifecycle_handle_cmd(strim(command));
+    return ret ? ret : (ssize_t) length;
+}
+
+static const struct file_operations nz_event_fops = {
+    .read = nz_event_read,
+    .write = nz_event_write,
+    .llseek = no_llseek,
+    .poll = nz_event_poll,
+    .release = nz_event_release,
 };
 
-static int nz_status_show(struct seq_file *m, void *v) {
+int nz_lifecycle_open_fd(void) {
+    int fd;
+
+    if (!READ_ONCE(nz_lifecycle_active)) return -ENODEV;
+    if (!nz_module_get()) return -ENODEV;
+    fd = anon_inode_getfd("[eventpoll]", &nz_event_fops, NULL,
+                          O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) nz_module_put();
+    return fd;
+}
+
+int nz_lifecycle_format_status(struct nz_strbuf *sb) {
     struct nz_tracked_zygote tracked[8];
     unsigned int tracked_total = 0;
     unsigned int tracked_count;
     unsigned long flags;
     unsigned int i;
 
-    (void) v;
+    if (!READ_ONCE(nz_lifecycle_active)) return -ENODEV;
 
     spin_lock_irqsave(&nz_tracked_lock, flags);
     for (i = 0, tracked_count = 0; i < NZ_LIFE_MAX_TRACKED; i++) {
@@ -532,51 +535,28 @@ static int nz_status_show(struct seq_file *m, void *v) {
     }
     spin_unlock_irqrestore(&nz_tracked_lock, flags);
 
-    seq_printf(m, "state=loaded\n");
-    seq_printf(m, "enabled=%u\n", READ_ONCE(nz_lifecycle_enabled) ? 1 : 0);
-    seq_printf(m, "track_zygote_forks=%u\n",
-               READ_ONCE(nz_track_zygote_forks) ? 1 : 0);
-    seq_printf(m, "exit_hook=%s\n",
-               nz_exit_uses_process_exit ? "sched_process_exit"
-                                         : (nz_exit_tp ? "sched_process_free"
-                                                       : "none"));
-    seq_printf(m, "fork_events=%llu\n", atomic64_read(&nz_fork_events));
-    seq_printf(m, "exec_events=%llu\n", atomic64_read(&nz_exec_events));
-    seq_printf(m, "exit_events=%llu\n", atomic64_read(&nz_exit_events));
-    seq_printf(m, "dropped=%llu\n", atomic64_read(&nz_dropped));
-    seq_printf(m, "track_dropped=%llu\n", atomic64_read(&nz_track_dropped));
-    seq_printf(m, "pending=%u\n", READ_ONCE(nz_count));
-    seq_printf(m, "tracked=%u\n", tracked_total);
+    nz_sb_printf(sb, "state=loaded\n");
+    nz_sb_printf(sb, "enabled=%u\n", READ_ONCE(nz_lifecycle_enabled) ? 1 : 0);
+    nz_sb_printf(sb, "track_zygote_forks=%u\n",
+                 READ_ONCE(nz_track_zygote_forks) ? 1 : 0);
+    nz_sb_printf(sb, "exit_hook=%s\n",
+                 nz_exit_uses_process_exit ? "sched_process_exit"
+                                           : (nz_exit_tp ? "sched_process_free"
+                                                         : "none"));
+    nz_sb_printf(sb, "fork_events=%llu\n", atomic64_read(&nz_fork_events));
+    nz_sb_printf(sb, "exec_events=%llu\n", atomic64_read(&nz_exec_events));
+    nz_sb_printf(sb, "exit_events=%llu\n", atomic64_read(&nz_exit_events));
+    nz_sb_printf(sb, "dropped=%llu\n", atomic64_read(&nz_dropped));
+    nz_sb_printf(sb, "track_dropped=%llu\n", atomic64_read(&nz_track_dropped));
+    nz_sb_printf(sb, "pending=%u\n", READ_ONCE(nz_count));
+    nz_sb_printf(sb, "tracked=%u\n", tracked_total);
     for (i = 0; i < tracked_count; i++)
-        seq_printf(m, "tracked_pid=%d\n", tracked[i].pid);
+        nz_sb_printf(sb, "tracked_pid=%d\n", tracked[i].pid);
     if (tracked_total > tracked_count)
-        seq_printf(m, "tracked_truncated=1\n");
-    seq_printf(m, "abi=1\n");
+        nz_sb_printf(sb, "tracked_truncated=1\n");
+    nz_sb_printf(sb, "abi=1\n");
     return 0;
 }
-
-static int nz_status_open(struct inode *inode, struct file *file) {
-    int ret;
-
-    if (!nz_module_get()) return -ENODEV;
-    ret = single_open(file, nz_status_show, NULL);
-    if (ret) nz_module_put();
-    return ret;
-}
-
-static int nz_status_release(struct inode *inode, struct file *file) {
-    const int ret = single_release(inode, file);
-
-    nz_module_put();
-    return ret;
-}
-
-static const struct proc_ops nz_status_ops = {
-    .proc_open = nz_status_open,
-    .proc_read = seq_read,
-    .proc_lseek = seq_lseek,
-    .proc_release = nz_status_release,
-};
 
 int nz_lifecycle_init(void) {
     int ret;
@@ -590,26 +570,10 @@ int nz_lifecycle_init(void) {
     nz_tail = 0;
     WRITE_ONCE(nz_count, 0);
 
-    nz_event_proc = proc_create("cpu", 0600, nz_proc_root, &nz_event_ops);
-    if (!nz_event_proc) {
-        nz_pr_err("neozygisk_lifecycle: cannot create event proc entry\n");
-        ret = -ENOMEM;
-        goto err_ring;
-    }
-
-    nz_status_proc = proc_create("cores", 0400, nz_proc_root, &nz_status_ops);
-    if (!nz_status_proc) {
-        nz_pr_err("neozygisk_lifecycle: cannot create status proc entry\n");
-        proc_remove(nz_event_proc);
-        nz_event_proc = NULL;
-        ret = -ENOMEM;
-        goto err_ring;
-    }
-
     ret = nz_register(&nz_fork_tp, "sched_process_fork", nz_on_fork_probe);
     if (ret) {
         nz_pr_err("neozygisk_lifecycle: fork tracepoint failed: %d\n", ret);
-        goto err_proc;
+        goto err_ring;
     }
 
     ret = nz_register(&nz_exec_tp, "sched_process_exec", nz_on_exec_probe);
@@ -630,17 +594,12 @@ int nz_lifecycle_init(void) {
     }
 
     nz_lifecycle_active = true;
-    nz_pr_info("neozygisk_lifecycle: loaded, events=/proc/soc_info/cpu\n");
+    nz_pr_info("neozygisk_lifecycle: loaded, ctl=prctl+anon_inode\n");
     return 0;
 
 err_fork:
     nz_unregister(&nz_fork_tp, nz_on_fork_probe);
     tracepoint_synchronize_unregister();
-err_proc:
-    proc_remove(nz_status_proc);
-    proc_remove(nz_event_proc);
-    nz_status_proc = NULL;
-    nz_event_proc = NULL;
 err_ring:
     kvfree(nz_ring);
     nz_ring = NULL;
@@ -657,10 +616,6 @@ void nz_lifecycle_exit(void) {
     nz_unregister(&nz_exec_tp, nz_on_exec_probe);
     nz_unregister(&nz_fork_tp, nz_on_fork_probe);
     tracepoint_synchronize_unregister();
-    proc_remove(nz_status_proc);
-    proc_remove(nz_event_proc);
-    nz_status_proc = NULL;
-    nz_event_proc = NULL;
 
     spin_lock_irqsave(&nz_ring_lock, flags);
     ring = nz_ring;

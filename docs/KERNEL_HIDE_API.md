@@ -14,10 +14,10 @@
    - `zygiskd` 在接收请求时通过 `SO_PEERCRED` 锁定调用方真实 `pid`（TGID），后续该 `hide_fd` 上的所有 VMA 操作**仅作用于当前进程**，无法越权操作其他进程。
 2. **执行隐藏（`postAppSpecialize` 或后台线程）**：
    - 模块通过 `hide_fd` 发送隐藏指令（支持 VMA 匿名伪装、VMA 整行隐藏、动态路径隐藏）。
-   - `zygiskd` 以 root 权限写入内核 procfs 接口：
-     - `/proc/soc_info/mem_info`（`vma_hide`：`show_map_vma` / `show_smap` kretprobe 视图过滤/伪装）
-     - `/proc/soc_info/chip_id`（`path_hide`：`vfs_getattr` / `inode_permission` kretprobe 动态路径隐藏）
-     - `/proc/soc_info/io_stat`（`fd_hide`：`proc_fd_link` kretprobe 隐藏 `/proc/<pid>/fd/<fd>` 并对 `AF_UNIX` socket 脱敏 `SO_PEERCRED`）
+   - `zygiskd` 以 root 权限通过 `prctl` 隐蔽控制通道（`neozygisk_ctl_uapi.h`）向内核下发指令：
+     - `NZ_CTL_TARGET_VMA_HIDE`（`vma_hide`：`show_map_vma` / `show_smap` kretprobe 视图过滤/伪装）
+     - `NZ_CTL_TARGET_PATH_HIDE`（`path_hide`：`vfs_getattr` / `inode_permission` kretprobe 动态路径隐藏）
+     - `NZ_CTL_TARGET_FD_HIDE`（`fd_hide`：`proc_fd_link` kretprobe 隐藏 `/proc/<pid>/fd/<fd>` 并对 `AF_UNIX` socket 脱敏 `SO_PEERCRED`）
 3. **自动回收（进程退出 / 定期 GC）**：
    - 当目标进程完全退出时，内核通过 `neozygisk_lifecycle` 的退出钩子（配合 `mm_users == 0` / `pid_task` 检查与后台定期 GC）自动清理该进程的 VMA/FD 规则，即使主线程先于工作线程退出也不会提前失效，同时避免内存与规则泄漏。
 
@@ -157,4 +157,4 @@ private:
    - 在 `preAppSpecialize` 获取 `hide_fd` 并调用 `api->exemptFd(hide_fd)`；
    - 若在 `postAppSpecialize` 之后（如 `InjectionThread`）继续使用，请只保留 `int hide_fd` 并调用 `neozygisk::HideVmaAnon(hide_fd, ...)` 等头文件内联函数；全部隐藏完成后 `close(hide_fd)` 即可，已下发的 VMA 规则会在进程退出时由内核自动回收。
 4. **内核配置开关**：
-   - 宿主设备需在 `kernel-modules.conf` 中启用 `vma_hide=1`（默认已开启）及 `lifecycle=1`（用于进程退出自动清理规则）。
+   - 宿主设备需在 `kernel-modules.conf` 中启用 `vma_hide=1`（默认已开启）及 `lifecycle=1`（用于进程退出自动清理规则）；如需使用 `HidePath`，需将 `path_hide` 设为 `1`（工作目录迁移至 `/data/system_de/` 后默认关闭）。

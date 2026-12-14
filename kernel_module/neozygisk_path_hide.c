@@ -76,7 +76,7 @@ static struct work_struct nz_extra_free_work;
  */
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
-static char nz_target_path[NZ_HIDE_PATH_LEN] = "/data/system/neozygisk";
+static char nz_target_path[NZ_HIDE_PATH_LEN] = "/data/system_de/neozygisk";
 module_param_string(target_path, nz_target_path, sizeof(nz_target_path), 0400);
 MODULE_PARM_DESC(target_path,
                  "Absolute path to hide from application VFS calls");

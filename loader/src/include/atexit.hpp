@@ -30,7 +30,7 @@ inline size_t page_size() {
 // of API level 35, this is limited by ART.
 constexpr size_t max_android_page_size() {
 #if defined(PAGE_SIZE)
-    return PAGE_SIZE;
+    return PAGE_SIZE > 16384 ? PAGE_SIZE : 16384;
 #else
     return 16384;
 #endif

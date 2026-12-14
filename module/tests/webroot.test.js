@@ -58,7 +58,7 @@ function loadScript(name) {
   vm.createContext(context);
   const source = fs
     .readFileSync(path.join(WEBROOT, name), "utf8")
-    .replaceAll("@WORK_DIRECTORY@", "/data/system/neozygisk")
+    .replaceAll("@WORK_DIRECTORY@", "/data/system_de/neozygisk")
     .replaceAll("@MODULE_ID@", "zygisksu");
   vm.runInContext(source, context);
   return { context, timers, window };
@@ -165,7 +165,7 @@ test("status command uses the configured work directory and module id", () => {
   const { context } = loadScript("script.js");
   const command = context.unifiedStatusCommand();
   assert.match(command, /\/data\/adb\/modules\/zygisksu\/bin\/zygisk-ptrace64/);
-  assert.match(command, /\/data\/system\/neozygisk\/status/);
+  assert.match(command, /\/data\/system_de\/neozygisk\/status/);
 });
 
 test("kernel module status is parsed", () => {

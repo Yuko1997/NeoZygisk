@@ -18,7 +18,7 @@ Android App 在当前 SELinux / UID 沙箱下能看到的证据尽量挖干净�
 - `/proc/kallsyms` 中的 `neozygisk` / `nz_guard_copy_mnt_ns` 符号；
 - `tainted` 的 out-of-tree 位与“没有可见 OOT 模块”的组合；
 - `copy_mnt_ns` 归一化后可能留下的 mount 传播塌缩旁证；
-- `/data/system/neozygisk`、`/data/adb/neozygisk` 等用户态残留。
+- `/data/system_de/neozygisk`、`/data/adb/neozygisk` 等用户态残留。
 
 同时保留一组通用的隐藏 LKM / Root 环境旁证，方便对照其他模块。
 
@@ -26,7 +26,7 @@ Android App 在当前 SELinux / UID 沙箱下能看到的证据尽量挖干净�
 
 - 不读取内核内存，不调用 Root，不依赖系统签名或厂商预装权限。
 - 不把 `/proc/modules` 为空、某个数据源 `DENIED` 或某个目录不存在当作“安全”。
-- 不把 `/data/system/neozygisk` 等用户态目录直接判为“内核模块已加载”。
+- 不把 `/data/system_de/neozygisk` 等用户态目录直接判为“内核模块已加载”。
 - 不做 KPM / 内核镜像 / 启动链的通用枚举；普通 App 没有这个能力。
 - 不包含任何提权利用代码，也不评估 root LPE / CVE 可利用性；提权漏洞不在
   本 Demo 的范围内。
@@ -100,7 +100,7 @@ g++ -B C:\mingw64\bin -static -std=c++20 -Wall -Wextra `
 |---|---|---|
 | `KD-NZ-001` | `/proc/soc_info` 出现 NeoZygisk 特征入口组合 | CRITICAL |
 | `KD-NZ-002` | 可见 `path_hide` / `mnt_guard` 等参数 | CRITICAL / HIGH |
-| `KD-NZ-003` | `target_path` 参数含 `/data/system/neozygisk` | CRITICAL |
+| `KD-NZ-003` | `target_path` 参数含 `/data/system_de/neozygisk` | CRITICAL |
 | `KD-NZ-004` | NeoZygisk 用户态目录/调试目录存在 | MEDIUM / LOW |
 | `KD-NZ-005` | `/proc/soc_info` 只出现部分入口 | HIGH |
 | `KD-NZ-006` | `TMP_PATH` / 环境变量含 NeoZygisk 标记 | HIGH / CRITICAL |
@@ -183,7 +183,7 @@ g++ -B C:\mingw64\bin -static -std=c++20 -Wall -Wextra `
    `/sys/module/soc_info` 在新构建中应为 `MISSING`，因此
    `KD-NZ-009` / `KD-GEN-001` 不应命中。若 `/proc/modules` 可读，全局
    `taint=O` 仍可能由 KernelSU 或其他 OOT 模块造成，`KD-GEN-002` 仍可能命中。
-3. 开启 `path_hide=1`：`/data/system/neozygisk` 的 `stat` 应返回 `ENOENT`，
+3. 开启 `path_hide=1`：`/data/system_de/neozygisk` 的 `stat` 应返回 `ENOENT`，
    但不应因此清除内核侧证据。
 4. 开启 `mnt_guard=1`：`/proc/self/mountinfo` 的 master 树可能塌缩，
    仅作为 LOW 旁证，必须与内核模块证据联合判断。

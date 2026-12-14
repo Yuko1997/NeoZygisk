@@ -166,19 +166,20 @@ pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
     let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     bind(&socket, &addr)?;
     listen(&socket, 128)?;
-    // Label the socket so the zygote domain may connect on enforcing-SELinux devices.
+    // Label the socket with the AOSP built-in zygote_socket type so zygote and
+    // system_server may connect on enforcing-SELinux devices without declaring a custom type.
     // The xattr is the same label `chcon` writes, without paying for a process spawn on
     // every daemon start. Older kernels or policies that reject it still get the command.
     if rustix::fs::lsetxattr(
         path,
         "security.selinux",
-        b"u:object_r:zygisk_file:s0\0",
+        b"u:object_r:zygote_socket:s0\0",
         XattrFlags::empty(),
     )
     .is_err()
     {
         Command::new("chcon")
-            .arg("u:object_r:zygisk_file:s0")
+            .arg("u:object_r:zygote_socket:s0")
             .arg(path)
             .status()?;
     }

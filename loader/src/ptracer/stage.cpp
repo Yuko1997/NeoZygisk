@@ -186,7 +186,7 @@ namespace {
 
 constexpr uid_t AID_SYSTEM = 1000;
 constexpr const char *kFileContext = "u:object_r:system_file:s0";
-constexpr const char *kSocketContext = "u:object_r:zygisk_file:s0";
+constexpr const char *kSocketContext = "u:object_r:zygote_socket:s0";
 constexpr const char *kEnforcePath = "/sys/fs/selinux/enforce";
 constexpr const char *kContextPath = "/sys/fs/selinux/context";
 constexpr const char *kBootIdPath = "/proc/sys/kernel/random/boot_id";
@@ -352,9 +352,9 @@ bool set_permissive() {
     return written;
 }
 
-/// Only our sepolicy.rule defines zygisk_file, and no framework loads it. The socket is
-/// then unlabeled and zygote's write denied, so the heartbeat fails and the injector loads
-/// nothing. Returns whether arming is worth attempting at all.
+/// Verify the loaded policy defines the AOSP zygote_socket type used for the daemon socket.
+/// If missing, the socket would remain unlabeled and zygote's write denied, so the heartbeat
+/// fails and the injector loads nothing. Returns whether arming is worth attempting at all.
 bool check_selinux(bool permissive) {
     if (!selinux_enforcing()) return true;
 
@@ -363,7 +363,7 @@ bool check_selinux(bool permissive) {
     if (!selinux_knows(kFileContext)) return true;
     if (selinux_knows(kSocketContext)) return true;
 
-    WARN("the loaded policy has no zygisk_file type: sepolicy.rule was never applied");
+    WARN("the loaded policy has no zygote_socket type");
     if (permissive) {
         if (set_permissive()) {
             WARN("SELinux set permissive, which lasts until the next reboot");

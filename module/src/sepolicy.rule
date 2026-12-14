@@ -2,13 +2,13 @@
 # newlines and semicolons, and the tail of a split comment no longer starts with a hash,
 # so it is parsed as a rule and aborts the install.
 
-type zygisk_file file_type
-typeattribute zygisk_file mlstrustedobject
-allow zygote zygisk_file sock_file {read write}
+# Use the AOSP built-in zygote_socket label on the daemon control socket instead of
+# declaring a custom SELinux type that DirtySepolicy and similar auditors probe for.
+allow zygote zygote_socket sock_file {read write getattr}
 
 # A late-injected system_server pings the daemon as u:r:system_server:s0, so it needs the
 # socket file and the listening socket, which the daemon creates as u:r:zygote:s0.
-allow system_server zygisk_file sock_file {read write}
+allow system_server zygote_socket sock_file {read write getattr}
 allow system_server zygote unix_stream_socket connectto
 
 allow zygote magisk lnk_file read

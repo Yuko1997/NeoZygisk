@@ -26,7 +26,7 @@ static void report(const char *name, int ret, int error, unsigned long long ino,
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/data/system/neozygisk";
+    const char *path = argc > 1 ? argv[1] : "/data/system_de/neozygisk";
     struct stat st;
     struct statx stx;
     int ret;

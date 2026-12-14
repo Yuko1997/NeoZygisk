@@ -93,9 +93,9 @@ pwsh -NoProfile -File kernel_module/tests/verify_build_manifest.ps1
 用户拷贝 API，而目标 stock 内核未导出可用符号。因此当前实现只保留按 inode 匹配的
 `vfs_getattr` 主探针，避免引入原子上下文违规、私有 ABI 依赖和新的 CFI 风险。
 
-模块参数本身的默认值是 `path_hide=0`；发布配置
-`kernel-modules.conf` 会显式传入 `path_hide=1`。手动 `insmod` 且不传参数时
-仍保持关闭，避免误加载就改变设备行为：
+模块参数本身的默认值与发布配置 `kernel-modules.conf` 的默认值均为 `path_hide=0`
+（工作目录位于 `0770 system:system` 的 `/data/system_de/neozygisk`，通常无需额外 VFS 隐藏）。
+需要时可在 `kernel-modules.conf` 中设为 `path_hide=1` 或手动 `insmod` 传入：
 
 ```sh
 insmod neozygisk_kernel.ko path_hide=1
@@ -111,10 +111,10 @@ unhide/unload 入口，更新或卸载依赖冷重启。
 已在 arm64 真机（Android 17 / stock 内核）实测：app uid 的 `stat` 返回 `ENOENT`，
 root 保持可见，DuckDetector 的 `NeoZygisk directory` 告警消失。
 
-`target_path` 默认 `/data/system/neozygisk`，只能在加载时指定：
+`target_path` 默认 `/data/system_de/neozygisk`，只能在加载时指定：
 
 ```sh
-insmod neozygisk_kernel.ko path_hide=1 target_path=/data/system/neozygisk
+insmod neozygisk_kernel.ko path_hide=1 target_path=/data/system_de/neozygisk
 ```
 
 验证工具：
@@ -433,14 +433,14 @@ namespace/privatized/failure/residual 计数。
 或 `/proc/modules`。同一启动周期内再次执行时跳过重复 `insmod`，避免隐藏模块
 的 `MODULE_STATE_UNFORMED` 状态让内核加载器等待同名模块完成初始化。
 
-1. `neozygisk_kernel.ko lifecycle=1 path_hide=1 mnt_guard=1 hide_module=1`
+1. `neozygisk_kernel.ko lifecycle=1 path_hide=0 mnt_guard=1 hide_module=1`
 2. 启动 monitor（`stage post-fs-data`）
 
 开关在模块目录的 `kernel-modules.conf`：
 
 ```text
 lifecycle=1
-path_hide=1
+path_hide=0
 mnt_guard=1
 hide_module=1
 userspace_cleanup=auto
@@ -448,7 +448,7 @@ userspace_cleanup=auto
 
 `lifecycle/path_hide/mnt_guard` 的 `0` 表示对应 feature 不初始化；
 `hide_module=0` 表示模块保持可见。`mnt_guard=1` 和 `hide_module=1` 已是发布
-默认值；需要回退时改回 `0` 并冷启动。
+默认值（`path_hide` 默认为 `0`）；需要修改时调整配置并冷启动。
 加载失败只写 log，不阻断启动；内核不支持时 monitor 会自动回退到用户态轮询，
 路径隐藏也保持关闭。
 

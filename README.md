@@ -7,7 +7,7 @@ KernelSU and can replace Magisk's built-in Zygisk on supported devices.
 > [!IMPORTANT]
 > Starting with commit [4801182](https://github.com/Yuko1997/NeoZygisk/commit/4801182aa0b66344666b11422e4a3eec1727bc40),
 > this branch introduces kernel-space code: a loadable module that hooks `copy_mnt_ns` to normalize and filter mount
-> namespaces, hides `/data/system/neozygisk` from application `stat` calls, and consumes zygote fork/exec events through
+> namespaces, optionally hides `/data/system_de/neozygisk` from application `stat` calls, and consumes zygote fork/exec events through
 > tracepoints and kprobes. It is built and tuned exclusively for the maintainer's device, relying on that kernel's
 > private structures, symbol CRCs and ABI. This branch is therefore no longer suitable as a general-purpose solution.
 
@@ -81,7 +81,7 @@ doing when the ZIP was installed.
 
 KernelSU and APatch can open the module WebUI directly from the module page. It shows the
 current injector and Android 17 native zygote status, active Zygisk modules, and device details.
-Status is read through the tracer from the monitor-owned `/data/system/neozygisk/status` file, so
+Status is read through the tracer from the monitor-owned `/data/system_de/neozygisk/status` file, so
 the WebUI does not depend on the shell being able to read that directory directly. Module metadata
 and daemon display text remain in the human-readable `module.prop` view.
 

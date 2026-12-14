@@ -36,8 +36,8 @@
 |---|---|---|---|
 | `KD-NZ-001` | `/proc/soc_info` 出现至少 3 个 `cpu/cores/chip_id/revision` | CRITICAL | 本项目 proc 伪装根的强指纹 |
 | `KD-NZ-002` | 可见 `parameters/path_hide` 或 `mnt_guard` | CRITICAL / HIGH | 模块参数未随目录改名隐藏 |
-| `KD-NZ-003` | `parameters/target_path` 值含 `/data/system/neozygisk` | CRITICAL | 项目专用路径，直接命中 |
-| `KD-NZ-004` | `/data/system/neozygisk` 等用户态路径存在 | MEDIUM / LOW | **只证明 NeoZygisk 用户态残留，不证明 LKM 已加载** |
+| `KD-NZ-003` | `parameters/target_path` 值含 `/data/system_de/neozygisk` | CRITICAL | 项目专用路径，直接命中 |
+| `KD-NZ-004` | `/data/system_de/neozygisk` 等用户态路径存在 | MEDIUM / LOW | **只证明 NeoZygisk 用户态残留，不证明 LKM 已加载** |
 | `KD-NZ-005` | `/proc/soc_info` 只出现部分特征入口 | HIGH | 功能开关不同或目录被部分裁剪 |
 | `KD-NZ-006` | `TMP_PATH` / environ 含 `/data/adb` + `zygisk` 或 `neozygisk` | HIGH / CRITICAL | 运行环境/注入侧证据，不是模块列表 |
 | `KD-NZ-007` | 自身 maps / fd 出现 NeoZygisk 路径 | CRITICAL | 进程被注入或持有项目路径 fd |
@@ -48,7 +48,7 @@
 
 ### `KD-NZ-004` 为什么不是 CRITICAL
 
-`/data/system/neozygisk` 是 NeoZygisk 的用户态工作目录。它可以在以下情况存在：
+`/data/system_de/neozygisk` 是 NeoZygisk 的用户态工作目录。它可以在以下情况存在：
 
 - 模块已安装但内核模块未加载；
 - 内核模块加载失败；

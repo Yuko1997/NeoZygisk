@@ -58,6 +58,7 @@ android {
             cFlags("-std=c18", *defaultCFlags)
             cppFlags("-std=c++20", *defaultCFlags)
             arguments += "-DWORK_DIRECTORY=$workDirectory"
+            arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
             ccachePath?.let {
                 arguments += "-DNDK_CCACHE=$it"
             }

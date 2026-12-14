@@ -57,9 +57,15 @@ listOf("Debug", "Release").forEach { variantCap ->
             cargoArgs += listOf("build", "--target-dir", targetDir.absolutePath)
             if (isRelease) cargoArgs += "--release"
 
+            val rustFlags = listOfNotNull(
+                System.getenv("RUSTFLAGS")?.takeIf { it.isNotBlank() },
+                "-Clink-arg=-Wl,-z,max-page-size=16384"
+            ).joinToString(" ")
+
             providers.exec {
                 workingDir = projectDir
                 environment("ANDROID_NDK_HOME", ndkFile.absolutePath)
+                environment("RUSTFLAGS", rustFlags)
                 environment("MIN_APATCH_VERSION", minAPatchVersion.toString())
                 environment("MIN_KSU_VERSION", minKsuVersion.toString())
                 environment("MIN_MAGISK_VERSION", minMagiskVersion.toString())

@@ -83,7 +83,7 @@ kernel_module_loaded() {
 }
 
 lifecycle=$(kernel_setting lifecycle 1)
-path_hide=$(kernel_setting path_hide 1)
+path_hide=$(kernel_setting path_hide 0)
 path_hide_min_uid=$(kernel_setting path_hide_min_uid 10000)
 mnt_guard=$(kernel_setting mnt_guard 1)
 vma_hide=$(kernel_setting vma_hide 1)

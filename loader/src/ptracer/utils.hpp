@@ -65,7 +65,7 @@ bool get_regs(int pid, struct user_regs_struct &regs);
 
 bool set_regs(int pid, struct user_regs_struct &regs);
 
-std::string get_addr_mem_region(std::vector<MapInfo> &info, uintptr_t addr);
+std::string get_addr_mem_region(const std::vector<MapInfo> &info, uintptr_t addr);
 
 void *find_module_base(const std::vector<MapInfo> &info, std::string_view suffix);
 
@@ -90,7 +90,7 @@ bool remote_syscall(int pid, struct user_regs_struct &regs, long syscall_nr,
 
 int fork_dont_care();
 
-void wait_for_trace(int pid, int *status, int flags);
+bool wait_for_trace(int pid, int *status, int flags);
 
 std::string parse_status(int status);
 

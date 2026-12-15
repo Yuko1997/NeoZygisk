@@ -135,7 +135,7 @@ fn process_frame(pid: i32, buf: &[u8]) -> FrameStatus {
                         && !label.contains('\0') =>
                 {
                     let cmd = if label.is_empty() {
-                        format!("add {} {:x} {:x} anon -", pid, start, end)
+                        format!("add {} {:x} {:x} anon", pid, start, end)
                     } else {
                         format!("add {} {:x} {:x} anon {}", pid, start, end, label)
                     };

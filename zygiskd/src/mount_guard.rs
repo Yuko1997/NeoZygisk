@@ -265,6 +265,7 @@ pub fn sync_uid_policy(uid: i32, exempt: bool) {
             guard.insert(uid, exempt);
         }
         Err(e) => {
+            guard.remove(&uid);
             warn!(
                 "mount guard: failed to sync uid {} (exempt={}): {}",
                 uid, exempt, e

@@ -93,7 +93,7 @@ HookContext *g_hook;
     ret new_##func(__VA_ARGS__)
 
 DCL_HOOK_FUNC(static char *, strdup, const char *str) {
-    if (strcmp(kZygoteInit, str) == 0) {
+    if (g_hook != nullptr && str != nullptr && strcmp(kZygoteInit, str) == 0) {
         g_hook->hook_zygote_jni();
         g_hook->cached_map_infos = lsplt::MapInfo::Scan();
     }
@@ -107,7 +107,7 @@ DCL_HOOK_FUNC(int, fork) {
 
 // Unmount stuffs in the process's private mount namespace
 DCL_HOOK_FUNC(static int, unshare, int flags) {
-    if (g_ctx && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE)) {
+    if (g_ctx && g_hook && (flags & CLONE_NEWNS) && !(g_ctx->flags & SERVER_FORK_AND_SPECIALIZE)) {
         bool should_unmount = !(g_ctx->info_flags & (PROCESS_IS_MANAGER | PROCESS_GRANTED_ROOT)) &&
                               g_ctx->flags & DO_REVERT_UNMOUNT;
         if (!should_unmount && g_hook->zygote_unmounted) {
@@ -132,9 +132,8 @@ DCL_HOOK_FUNC(static int, unshare, int flags) {
 }
 
 DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *default_value) {
-    if (!g_hook->skip_hooking_unloader) {
+    if (g_hook && !g_hook->skip_hooking_unloader) {
         g_hook->hook_unloader();
-        g_hook->skip_hooking_unloader = true;
         for (auto it = g_hook->plt_backup.rbegin(); it != g_hook->plt_backup.rend(); ++it) {
             const auto &[dev, inode, sym, old_func] = *it;
             if (*old_func == old_property_get) {
@@ -145,6 +144,7 @@ DCL_HOOK_FUNC(int, property_get, const char *key, char *value, const char *defau
                     // A reverse_iterator must be converted to a forward iterator.
                     // The `base()` of the *next* iterator gives the correct position.
                     g_hook->plt_backup.erase(std::next(it).base());
+                    g_hook->skip_hooking_unloader = true;
                 }
                 break;
             }
@@ -179,8 +179,8 @@ DCL_HOOK_FUNC(static int, pthread_attr_setstacksize, void *target, size_t size) 
             LOGV("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
             [[clang::musttail]] return munmap(start_addr, block_size);
         }
-        g_hook = nullptr;
-        delete hook;
+        // Keep g_hook alive if restore_plt_hook failed so remaining PLT hooks remain safe.
+        LOGW("restore_plt_hook failed; keeping libzygisk.so mapped and HookContext alive");
     }
 
     return res;
@@ -321,9 +321,17 @@ void HookContext::hook_unloader() {
         }
     }
 
+    if (art_dev == 0 || art_inode == 0) {
+        LOGE("HookContext::hook_unloader: libart.so not found in maps");
+        return;
+    }
+
     PLT_HOOK_REGISTER(art_dev, art_inode, pthread_attr_setstacksize);
     if (!lsplt::CommitHook(cached_map_infos)) {
         LOGE("HookContext::hook_unloader failed");
+        plt_backup.erase(std::remove_if(plt_backup.begin(), plt_backup.end(),
+                                        [](auto &t) { return *std::get<3>(t) == nullptr; }),
+                         plt_backup.end());
     }
 }
 
@@ -396,6 +404,7 @@ void HookContext::hook_jni_methods(JNIEnv *env, const char *clz, JNIMethods meth
 }
 
 void HookContext::hook_zygote_jni() {
+    if (zygote_hooked) return;
     auto get_created_java_vms = reinterpret_cast<jint (*)(JavaVM **, jsize, jsize *)>(
         dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
     if (!get_created_java_vms) {
@@ -439,6 +448,7 @@ void HookContext::hook_zygote_jni() {
         return;
     }
     hook_jni_methods(env, kZygote, zygote_methods);
+    zygote_hooked = true;
 
     // Each Zygote entrypoint has several version variants in the table and only one
     // resolves per device. If none of a method's variants resolves (e.g. a new OS
@@ -460,6 +470,7 @@ void HookContext::hook_zygote_jni() {
 
 void HookContext::restore_zygote_hook(JNIEnv *env) {
     hook_jni_methods(env, kZygote, zygote_methods);
+    zygote_hooked = true;
 }
 
 // -----------------------------------------------------------------

@@ -439,7 +439,7 @@ void ZygiskContext::run_modules_pre() {
         if (entry == nullptr) {
             LOGW("module %s missing zygisk_module_entry, unloading", m.name.c_str());
             dlclose(handle);
-            had_pre_unload = true;
+            pre_unloaded++;
             continue;
         }
         modules.emplace_back(i, handle, entry);
@@ -478,15 +478,16 @@ void ZygiskContext::run_modules_post() {
         if (it->tryUnload()) modules_unloaded++;
     }
 
-    if (modules.size() > 0 || had_pre_unload) {
-        LOGV("modules unloaded: %zu/%zu", modules_unloaded, modules.size());
+    if (modules.size() > 0 || pre_unloaded > 0) {
+        LOGV("modules unloaded: %zu/%zu (pre-unloaded: %zu)", modules_unloaded, modules.size(),
+             pre_unloaded);
         // Scrub atexit holes whenever any module unloaded, even if others stay resident:
         // recompact() compacts null holes left by dlclose() while preserving live entries.
-        if (modules_unloaded > 0 || had_pre_unload) clean_libc_trace();
+        if (modules_unloaded > 0 || pre_unloaded > 0) clean_libc_trace();
         // "zygisk-module" is the memfd name (zygiskd.rs:264); b4d31ab fixed the same
         // stale needle in spoof_virtual_maps but missed this call site.
-        clean_linker_trace("zygisk-module", modules.size() + (had_pre_unload ? 1 : 0),
-                           modules_unloaded + (had_pre_unload ? 1 : 0), true);
+        clean_linker_trace("zygisk-module", modules.size() + pre_unloaded,
+                           modules_unloaded + pre_unloaded, true);
         if (g_hook != nullptr) {
             g_hook->should_spoof_maps =
                 (flags & APP_SPECIALIZE) && (modules.size() - modules_unloaded) > 0;
@@ -651,7 +652,8 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
                 LOGV("kernel mount guard cleaned zygote mount namespace in place");
             }
         }
-    } else if (!g_hook->zygote_unmounted && g_hook->zygote_traces.size() == 0) {
+    } else if (!g_hook->zygote_unmounted && !g_hook->zygote_cleanup_aborted &&
+               g_hook->zygote_traces.size() == 0) {
         info_flags = zygiskd::GetProcessFlags(args.app->uid);
 
         // App Profile is authoritative: an app that disabled "umount modules" must not
@@ -671,8 +673,10 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
                  process != nullptr ? process : "<unknown>");
         }
 
-        if (wants_zygote_cleanup &&
-            !abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
+        if (wants_zygote_cleanup && abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
+            g_hook->zygote_cleanup_aborted = true;
+            g_hook->zygote_traces.clear();
+        } else if (wants_zygote_cleanup) {
             auto removal_predicate = [](const mount_info &trace) {
                 LOGV("unmounting %s (mnt_id: %u)", trace.target.c_str(), trace.id);
                 if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {

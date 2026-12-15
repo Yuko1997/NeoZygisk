@@ -1,4 +1,5 @@
 #include "files.hpp"
+#include "logging.hpp"
 
 #include <sys/sysmacros.h>
 
@@ -17,6 +18,9 @@ void file_readline(bool trim, FILE *fp, const std::function<bool(std::string_vie
             while (*start == ' ') ++start;
         }
         if (!fn(start)) break;
+    }
+    if (ferror(fp)) {
+        PLOGE("file_readline: getline failed");
     }
     free(buf);
 }

@@ -54,13 +54,19 @@ bool initialize() {
 
     SoInfoWrapper::soinfo_free =
         ElfParser::findDirectSymbol<decltype(SoInfoWrapper::soinfo_free)>(linker, soinfo_free_name);
-    if (SoInfoWrapper::soinfo_free == nullptr) return false;
+    if (SoInfoWrapper::soinfo_free == nullptr) {
+        solinker = nullptr;
+        return false;
+    }
     LOGV("found symbol soinfo_free");
 
     SoInfoWrapper::soinfo_unload =
         ElfParser::findDirectSymbol<decltype(SoInfoWrapper::soinfo_unload)>(linker,
                                                                             soinfo_unload_name);
-    if (SoInfoWrapper::soinfo_unload == nullptr) return false;
+    if (SoInfoWrapper::soinfo_unload == nullptr) {
+        solinker = nullptr;
+        return false;
+    }
     LOGV("found symbol soinfo_unload");
 
     g_module_load_counter =
@@ -84,7 +90,10 @@ bool initialize() {
     if (g_module_unload_counter != nullptr) LOGV("found symbol g_module_unload_counter");
 
     somain = ElfParser::resolveSymbolPointer<SoInfoWrapper>(linker, somain_sym_name.data());
-    if (somain == nullptr) return false;
+    if (somain == nullptr) {
+        solinker = nullptr;
+        return false;
+    }
     LOGV("found symbol somain at %p", somain);
 
     return findHeuristicOffsets(linker.getLibraryPath(), vdso);
@@ -264,11 +273,17 @@ void resetCounters(size_t load, size_t unload) {
         *g_module_load_counter = loaded_modules - load;
         LOGV("reset g_module_load_counter: [%zu -> %zu]", (size_t) loaded_modules,
              (size_t) *g_module_load_counter);
+    } else {
+        LOGW("g_module_load_counter (%zu) < expected (%zu), skipping reset",
+             (size_t) loaded_modules, load);
     }
     if (unloaded_modules >= unload) {
         *g_module_unload_counter = unloaded_modules - unload;
         LOGV("reset g_module_unload_counter: [%zu -> %zu]", (size_t) unloaded_modules,
              (size_t) *g_module_unload_counter);
+    } else {
+        LOGW("g_module_unload_counter (%zu) < expected (%zu), skipping reset",
+             (size_t) unloaded_modules, unload);
     }
 }
 }  // namespace Linker

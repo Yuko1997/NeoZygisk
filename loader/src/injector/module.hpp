@@ -266,7 +266,7 @@ struct ZygiskContext {
     uint32_t flags;
     uint32_t info_flags;
     bool fork_failed = false;
-    bool had_pre_unload = false;
+    size_t pre_unloaded = 0;
     std::vector<bool> allowed_fds;
     std::vector<int> exempted_fds;
 
@@ -327,6 +327,8 @@ struct HookContext {
     bool should_unmap = false;
     bool skip_hooking_unloader = false;
     bool zygote_unmounted = false;
+    bool zygote_cleanup_aborted = false;
+    bool zygote_hooked = false;
     jint MODIFIER_NATIVE = 0;
     jmethodID member_getModifiers = nullptr;
     std::vector<lsplt::MapInfo> cached_map_infos = {};

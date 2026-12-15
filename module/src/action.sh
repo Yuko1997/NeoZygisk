@@ -4,6 +4,13 @@ case "$0" in
   */*) MODDIR=${0%/*} ;;
   *) MODDIR=. ;;
 esac
-TRACER=$MODDIR/bin/zygisk-ptrace64
-[ -f "$TRACER" ] || TRACER=$MODDIR/bin/zygisk-ptrace32
-exec "$TRACER" status
+ERROR="zygisk-ptrace not found"
+for TRACER in "$MODDIR/bin/zygisk-ptrace64" "$MODDIR/bin/zygisk-ptrace32"; do
+  [ -f "$TRACER" ] || continue
+  if [ -x "$TRACER" ]; then
+    exec "$TRACER" status
+  fi
+  ERROR="$TRACER is not executable"
+done
+echo "NeoZygisk: $ERROR" >&2
+exit 1

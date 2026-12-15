@@ -1174,8 +1174,9 @@ void AppMonitor::SocketHandler::HandleEvent([[maybe_unused]] EventLoop &loop, ui
         ssize_t nread = recv(sock_fd_, &msg_header, sizeof(CtlMessage), MSG_PEEK | MSG_TRUNC);
         if (nread == -1) {
             if (errno == EAGAIN) break;
+            if (errno == EINTR) continue;
             PLOGE("SocketHandler: recv(peek)");
-            continue;
+            break;
         }
         ssize_t real_size;
         constexpr size_t kMaxCtlPayload = 64 * 1024;
@@ -1626,7 +1627,11 @@ void AppMonitor::SigChldHandler::handleTracedProcess(int pid, int &status) {
         if (event == PTRACE_EVENT_FORK) {
             ptrace(PTRACE_CONT, pid, 0, 0);
             keep_attached = true;
-        } else if (event == 0 && sig != SIGTRAP && sig != SIGSTOP) {
+        } else if (sig == SIGSTOP) {
+            // Preserve pre-exec tracing if target receives an external SIGSTOP.
+            ptrace(PTRACE_CONT, pid, 0, 0);
+            keep_attached = true;
+        } else if (event == 0 && sig != SIGTRAP) {
             ptrace(PTRACE_CONT, pid, 0, sig);
             keep_attached = true;
         } else {
@@ -1769,17 +1774,33 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
             break;
         }
         bool got_sigstop = false;
+        struct timespec handover_start {};
+        clock_gettime(CLOCK_MONOTONIC, &handover_start);
         for (int attempt = 0; attempt < 8; ++attempt) {
             pid_t waited = -1;
-            do {
-                waited = waitpid(pid, &status, __WALL);
-            } while (waited == -1 && errno == EINTR);
+            while (true) {
+                waited = waitpid(pid, &status, __WALL | WNOHANG);
+                if (waited != 0) break;
+                struct timespec now {};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                const long long elapsed_ms = (now.tv_sec - handover_start.tv_sec) * 1000LL +
+                                             (now.tv_nsec - handover_start.tv_nsec) / 1000000LL;
+                if (elapsed_ms >= 1500) {
+                    LOGW("waitpid target %d for SIGSTOP handover timed out", pid);
+                    errno = ETIMEDOUT;
+                    waited = -1;
+                    break;
+                }
+                usleep(1000);
+            }
             if (waited == -1) {
+                if (errno == EINTR) continue;
                 PLOGE("waitpid target %d for SIGSTOP handover", pid);
                 status = 0;
                 break;
             }
-            if (stopped_with(status, SIGSTOP, 0)) {
+            if (stopped_with(status, SIGSTOP, 0) ||
+                stopped_with(status, SIGSTOP, PTRACE_EVENT_STOP)) {
                 got_sigstop = true;
                 break;
             }

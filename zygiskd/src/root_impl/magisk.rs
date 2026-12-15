@@ -105,8 +105,15 @@ pub fn uid_is_manager(uid: i32) -> bool {
     let query = "SELECT value FROM strings WHERE key=\"requester\" LIMIT 1";
     if let Some(output) = run_command("magisk", &["--sqlite", &query]) {
         if let Some(manager_pkg) = output.trim().strip_prefix("value=") {
-            if let Ok(metadata) = fs::metadata(format!("/data/user_de/0/{}", manager_pkg)) {
-                return metadata.st_uid() == uid as u32;
+            let valid_pkg = !manager_pkg.is_empty()
+                && !manager_pkg.contains("..")
+                && manager_pkg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_');
+            if valid_pkg {
+                if let Ok(metadata) = fs::metadata(format!("/data/user_de/0/{}", manager_pkg)) {
+                    return metadata.st_uid() == uid as u32;
+                }
             }
         }
     }

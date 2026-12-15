@@ -46,7 +46,8 @@ void spoof_virtual_maps(const char *path, bool clear_write_permission) {
         if (strstr(map.path.c_str(), path)) {
             LOGV("spoofing entry path contaning string %s", map.path.c_str());
             // Create an anonymous mapping to hold a copy of the original data
-            void *copy = mmap(nullptr, size, PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+            void *copy =
+                mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
             if (copy == MAP_FAILED) {
                 LOGE("failed to backup block %s [%p, %p]", map.path.c_str(), addr,
                      (void *) map.end);
@@ -57,6 +58,12 @@ void spoof_virtual_maps(const char *path, bool clear_write_permission) {
                 mprotect(addr, size, PROT_READ);
             }
             memcpy(copy, addr, size);
+            // Set target permissions on the backup page before mremap so concurrent threads never
+            // observe a non-readable / non-executable window on the target range.
+            if (mprotect(copy, size, map.perms) == -1) {
+                PLOGE("mprotect backup block %s [%p, %p]", map.path.c_str(), addr,
+                      (void *) map.end);
+            }
             // Overwrite the original mapping with our anonymous copy. On success,
             // mremap(..., MREMAP_FIXED) atomically unmaps `copy`; only unmap on failure.
             if (mremap(copy, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr) == MAP_FAILED) {
@@ -64,7 +71,7 @@ void spoof_virtual_maps(const char *path, bool clear_write_permission) {
                 munmap(copy, size);
                 continue;
             }
-            // Restore the original permissions
+            // Ensure final permissions match map.perms
             mprotect(addr, size, map.perms);
             prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, size, "dalvik-DEX data");
         }

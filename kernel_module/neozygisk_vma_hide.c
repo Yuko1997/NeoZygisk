@@ -713,7 +713,10 @@ int nz_vma_hide_handle_cmd(char *p) {
         } else {
             return -EINVAL;
         }
-        if (cursor) label = strim(cursor);
+        if (cursor) {
+            label = strim(cursor);
+            if (!strcmp(label, "-")) label = NULL;
+        }
         ret = nz_vma_add_rule(tgid, start, end, mode, label);
         if (ret) return ret;
     } else {

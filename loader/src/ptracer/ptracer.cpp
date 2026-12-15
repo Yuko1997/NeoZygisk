@@ -12,6 +12,7 @@
 #include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cinttypes>
@@ -333,7 +334,10 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
             return false;
         }
 
-        wait_for_trace(pid, &status, __WALL);
+        if (!wait_for_trace(pid, &status, __WALL)) {
+            restore_auxv_entry();
+            return false;
+        }
 
         // Handle Stops
         if (WIFSTOPPED(status)) {
@@ -449,18 +453,35 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 #define STOPPED_WITH(sig, event)                                                                   \
     (WIFSTOPPED(status) && WSTOPSIG(status) == (sig) && (status >> 16) == (event))
 
+static bool wait_for_process_timeout(int pid, int *status, int timeout_ms) {
+    struct timespec start {};
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (true) {
+        pid_t waited = waitpid(pid, status, __WALL | WNOHANG);
+        if (waited == pid) {
+            return true;
+        }
+        if (waited == -1) {
+            if (errno == EINTR) continue;
+            PLOGE("waitpid on pid %d", pid);
+            return false;
+        }
+        struct timespec now {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000LL +
+                               (now.tv_nsec - start.tv_nsec) / 1000000LL;
+        if (elapsed_ms >= timeout_ms) {
+            LOGW("waitpid on pid %d timed out after %d ms", pid, timeout_ms);
+            return false;
+        }
+        usleep(1000);
+    }
+}
+
 // Common wait routine to avoid repetition.
 // Returns false if wait failed or process died unexpectedly.
 static bool wait_for_process(int pid, int *status) {
-    pid_t waited = -1;
-    do {
-        waited = waitpid(pid, status, __WALL);
-    } while (waited == -1 && errno == EINTR);
-    if (waited < 0) {
-        PLOGE("waitpid on pid %d", pid);
-        return false;
-    }
-    return true;
+    return wait_for_process_timeout(pid, status, 5000);
 }
 
 /**
@@ -563,10 +584,13 @@ static bool detach_with_gki_workaround(int pid, int detach_signal) {
         return false;
     }
 
-    // 2. Wait for the syscall stop
-    if (!wait_for_process(pid, &status)) {
-        // If wait fails, force detach
+    // 2. Wait for the syscall stop (bounded so a live tracee blocked in epoll_wait cannot freeze).
+    if (!wait_for_process_timeout(pid, &status, 1500)) {
+        // If wait fails or times out, force detach and ensure SIGCONT when waking a stopped spawn.
         ptrace(PTRACE_DETACH, pid, 0, detach_signal);
+        if (detach_signal == SIGCONT) {
+            kill(pid, SIGCONT);
+        }
         return false;
     }
 
@@ -606,8 +630,14 @@ static bool trace_with_seize(int pid, TraceMode mode, bool *hooked, bool *seize_
     int status;
 // Helper macro for local flow control
 #define BAIL_AND_DETACH                                                                            \
-    ptrace(PTRACE_DETACH, pid, 0, 0);                                                              \
-    return false;
+    do {                                                                                           \
+        int detach_sig = process_started ? 0 : SIGCONT;                                            \
+        ptrace(PTRACE_DETACH, pid, 0, detach_sig);                                                 \
+        if (!process_started) {                                                                    \
+            kill(pid, SIGCONT);                                                                    \
+        }                                                                                          \
+        return false;                                                                              \
+    } while (0);
 
     // Wait for the initial Seize stop
     if (!wait_for_process(pid, &status)) {

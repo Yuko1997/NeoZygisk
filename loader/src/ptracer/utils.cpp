@@ -279,12 +279,14 @@ void align_stack(struct user_regs_struct &regs, long preserve) {
  * @return The address of the string in the remote process, or 0 on failure.
  */
 uintptr_t push_string(int pid, struct user_regs_struct &regs, const char *str) {
+    const auto saved_sp = regs.REG_SP;
     size_t len = strlen(str) + 1;
     regs.REG_SP -= len;
     align_stack(regs);  // Re-align after subtracting length.
 
     uintptr_t remote_addr = regs.REG_SP;
     if (write_proc(pid, remote_addr, str, len) != static_cast<ssize_t>(len)) {
+        regs.REG_SP = saved_sp;
         LOGE("failed to write string '%s' to remote process", str);
         return 0;  // Return 0 on failure.
     }
@@ -590,6 +592,7 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
     if (args.size() > 8) {
         size_t stack_args_size = (args.size() - 8) * sizeof(long);
         regs.REG_SP -= stack_args_size;
+        align_stack(regs);
         if (write_proc(pid, regs.REG_SP, args.data() + 8, stack_args_size) !=
             (ssize_t) stack_args_size) {
             LOGE("failed to push stack arguments for aarch64 call");
@@ -607,6 +610,7 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
     if (args.size() > 4) {
         size_t stack_args_size = (args.size() - 4) * sizeof(long);
         regs.REG_SP -= stack_args_size;
+        align_stack(regs);
         if (write_proc(pid, (uintptr_t) regs.REG_SP, args.data() + 4, stack_args_size) !=
             (ssize_t) stack_args_size) {
             LOGE("failed to push stack arguments for arm call");
@@ -645,7 +649,9 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
         }
         inject_sig = 0;
         int status = 0;
-        wait_for_trace(pid, &status, __WALL);  // wait_for_trace handles intermediate stops
+        if (!wait_for_trace(pid, &status, __WALL)) {  // wait_for_trace handles intermediate stops
+            return 0;
+        }
 
         if (!get_regs(pid, regs)) {
             LOGE("remote_call: failed to get registers after call");
@@ -771,14 +777,14 @@ void tracee_skip_syscall(int pid) {
 
 // waitpid, retried over EINTR, with the injector's own seccomp event answered in place: its
 // syscall is skipped and the tracee resumed, so callers only ever see a stop they asked for.
-void wait_for_trace(int pid, int *status, int flags) {
+bool wait_for_trace(int pid, int *status, int flags) {
     while (true) {
         if (waitpid(pid, status, flags) == -1) {
             if (errno == EINTR) {
                 continue;
             }
             PLOGE("waitpid(%d)", pid);
-            exit(1);
+            return false;
         }
 
         // The event itself is the point: raising it overwrote ptrace_message with zero.
@@ -791,10 +797,10 @@ void wait_for_trace(int pid, int *status, int flags) {
 
         if (!WIFSTOPPED(*status)) {
             LOGE("process %d did not stop as expected: %s", pid, parse_status(*status).c_str());
-            exit(1);
+            return false;
         }
 
-        return;
+        return true;
     }
 }
 
@@ -958,11 +964,15 @@ std::vector<pid_t> find_processes_by_exe(std::string_view exe) {
 }
 
 /**
- * @brief Tests whether a library whose path contains the given suffix is mapped into a process.
+ * @brief Tests whether a library whose basename matches `suffix` is mapped into a process.
  */
 bool has_library_mapped(pid_t pid, std::string_view suffix) {
     for (const auto &info : MapInfo::Scan(std::to_string(pid))) {
-        if (info.path.find(suffix) != std::string::npos) return true;
+        const auto pos = info.path.rfind('/');
+        const std::string_view base =
+            (pos == std::string::npos) ? std::string_view(info.path)
+                                       : std::string_view(info.path).substr(pos + 1);
+        if (base == suffix) return true;
     }
     return false;
 }

@@ -1,4 +1,5 @@
 #include "kernel_ctl.hpp"
+#include "logging.hpp"
 
 #include <sys/prctl.h>
 #include <cerrno>
@@ -53,6 +54,10 @@ bool read_status(uint32_t target, std::string &out) {
     req.buf_len = sizeof(buf) - 1;
     if (!invoke(req)) return false;
     const size_t len = req.out_len < sizeof(buf) ? req.out_len : sizeof(buf) - 1;
+    if (req.result > static_cast<int64_t>(len)) {
+        LOGW("kernel_ctl: status for target %u truncated (%lld > %zu)", target,
+             static_cast<long long>(req.result), len);
+    }
     out.assign(buf, len);
     return true;
 }

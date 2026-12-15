@@ -1,5 +1,6 @@
 #include "fossil.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -138,7 +139,9 @@ void MountArgv::parseFromMemory(const char* start, const char* search_limit) {
     const char* remnants_start = end_of_fossil;
     const char* remnants_end = find_double_null(remnants_start, search_limit);
 
-    m_remnant_size = remnants_end ? (remnants_end - remnants_start) : 0;
+    const size_t raw_remnant = remnants_end ? static_cast<size_t>(remnants_end - remnants_start) : 0;
+    constexpr size_t kMaxRemnantBytes = 4096;
+    m_remnant_size = std::min(raw_remnant, kMaxRemnantBytes);
     m_fossil_size = end_of_fossil - start;
     m_valid = true;
 }

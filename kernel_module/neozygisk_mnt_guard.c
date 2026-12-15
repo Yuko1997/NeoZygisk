@@ -35,6 +35,7 @@
 #include <linux/kallsyms.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/ktime.h>
 #include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/mm.h>
@@ -80,6 +81,10 @@
 #define NZ_DEFAULT_UNMOUNT_MIN_UID 10000u
 #define NZ_AID_WEBVIEW_ZYGOTE 1053u
 #define NZ_AID_APP_ZYGOTE_START 90000u
+#define NZ_LATENCY_BUCKETS 12u
+static const unsigned int nz_latency_upper_us[NZ_LATENCY_BUCKETS] = {
+    10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000,
+};
 #define NZ_PATCH_B 1
 #define NZ_PATCH_LDR 4
 
@@ -187,6 +192,11 @@ module_param_named(expose_addresses, nz_expose_addresses, bool, 0400);
 MODULE_PARM_DESC(expose_addresses,
                  "Expose kernel text addresses in the guard status file (default: false)");
 
+static bool nz_guard_stats;
+module_param_named(guard_stats, nz_guard_stats, bool, 0600);
+MODULE_PARM_DESC(guard_stats,
+                 "Collect per-call latency and scan counters for copy_mnt_ns (default: false)");
+
 static bool nz_active;
 static bool nz_patched;
 static bool nz_state_error;
@@ -206,6 +216,16 @@ static atomic_t nz_inflight = ATOMIC_INIT(0);
 static atomic_t nz_tw_inflight = ATOMIC_INIT(0);
 static atomic64_t nz_calls = ATOMIC64_INIT(0);
 static atomic64_t nz_namespaces = ATOMIC64_INIT(0);
+static atomic64_t nz_guarded_namespaces = ATOMIC64_INIT(0);
+static atomic64_t nz_scanned_mounts = ATOMIC64_INIT(0);
+static atomic64_t nz_candidate_mounts = ATOMIC64_INIT(0);
+static atomic64_t nz_skipped_no_candidates = ATOMIC64_INIT(0);
+static atomic64_t nz_guard_ns = ATOMIC64_INIT(0);
+static atomic64_t nz_guard_ns_total_us = ATOMIC64_INIT(0);
+static atomic64_t nz_guard_ns_max_us = ATOMIC64_INIT(0);
+static atomic64_t nz_guard_ns_hist[NZ_LATENCY_BUCKETS] = { 0 };
+static atomic_t nz_last_guard_pid = ATOMIC_INIT(0);
+static atomic_t nz_last_guard_us = ATOMIC_INIT(0);
 static atomic64_t nz_privatized = ATOMIC64_INIT(0);
 static atomic64_t nz_normalize_failures = ATOMIC64_INIT(0);
 static atomic64_t nz_residual = ATOMIC64_INIT(0);
@@ -246,6 +266,15 @@ static DEFINE_SPINLOCK(nz_last_lock);
 static uid_t nz_exempt_uids[NZ_MAX_EXEMPT_UIDS];
 static unsigned int nz_exempt_count;
 static DEFINE_SPINLOCK(nz_exempt_lock);
+
+static char nz_ksu_source_cache[64];
+static DEFINE_SPINLOCK(nz_ksu_source_lock);
+enum nz_ksu_source_state {
+    NZ_KSU_SOURCE_UNKNOWN = 0,
+    NZ_KSU_SOURCE_PRESENT,
+    NZ_KSU_SOURCE_ABSENT,
+};
+static atomic_t nz_ksu_source_state = ATOMIC_INIT(NZ_KSU_SOURCE_UNKNOWN);
 
 struct nz_pending_ns {
     struct list_head node;
@@ -1038,9 +1067,131 @@ static bool nz_starts_with(const char *value, const char *prefix) {
     return strncmp(value, prefix, len) == 0;
 }
 
+static void nz_note_guard_ns(u32 elapsed_us) {
+    unsigned int bucket;
+
+    atomic64_inc(&nz_guard_ns);
+    atomic64_add(elapsed_us, &nz_guard_ns_total_us);
+    for (;;) {
+        s64 old = atomic64_read(&nz_guard_ns_max_us);
+
+        if (elapsed_us <= old ||
+            atomic64_cmpxchg(&nz_guard_ns_max_us, old, elapsed_us) == old)
+            break;
+    }
+    bucket = NZ_LATENCY_BUCKETS - 1;
+    for (unsigned int i = 0; i < NZ_LATENCY_BUCKETS; i++) {
+        if (elapsed_us <= nz_latency_upper_us[i]) {
+            bucket = i;
+            break;
+        }
+    }
+    atomic64_inc(&nz_guard_ns_hist[bucket]);
+
+    atomic_set(&nz_last_guard_pid, current->pid);
+    atomic_set(&nz_last_guard_us,
+               (int) min_t(u32, elapsed_us, (u32) INT_MAX));
+}
+
 static bool nz_source_is_module(const char *source) {
     if (!*nz_root_manager || !source) return false;
     return !strcasecmp(source, nz_root_manager);
+}
+
+static void nz_cache_ksu_source(const char *source) {
+    unsigned long flags;
+
+    if (!source || !*source) return;
+    spin_lock_irqsave(&nz_ksu_source_lock, flags);
+    if (strcmp(nz_ksu_source_cache, source))
+        strscpy(nz_ksu_source_cache, source, sizeof(nz_ksu_source_cache));
+    spin_unlock_irqrestore(&nz_ksu_source_lock, flags);
+}
+
+/*
+ * Walk up at most NZ_MAX_DENTRY_DEPTH ancestors under RCU to check whether
+ * `dentry` lies under a directory named `name` (optionally requiring its
+ * immediate parent to match `parent_name`). Returns true conservatively if the
+ * depth bound is exceeded so deep module trees are never missed.
+ */
+#define NZ_MAX_DENTRY_DEPTH 16
+static bool nz_dentry_under_name(const struct dentry *dentry, const char *name,
+                                 const char *parent_name) {
+    const struct dentry *cur;
+    bool matched = false;
+    unsigned int depth = 0;
+
+    if (!dentry) return false;
+    rcu_read_lock();
+    cur = dentry;
+    while (cur && depth < NZ_MAX_DENTRY_DEPTH) {
+        const struct dentry *parent = READ_ONCE(cur->d_parent);
+        const char *cur_name = READ_ONCE(cur->d_name.name);
+
+        if (cur_name && !strcmp(cur_name, name)) {
+            if (!parent_name) {
+                matched = true;
+                break;
+            }
+            if (parent && parent != cur) {
+                const char *p_name = READ_ONCE(parent->d_name.name);
+                if (p_name && !strcmp(p_name, parent_name)) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!parent || parent == cur) break;
+        cur = parent;
+        depth++;
+    }
+    if (depth == NZ_MAX_DENTRY_DEPTH) matched = true;
+    rcu_read_unlock();
+    return matched;
+}
+
+static bool nz_mountpoint_names_modules(const struct mount *mnt);
+
+/*
+ * Cheap pre-scan used before the d_path phase: a module mount is either the
+ * root manager's own mount (source == root_manager), the KernelSU loop device
+ * that carries /data/adb/modules, or a bind mount whose root lies under
+ * .../adb/modules. Ordinary system/storage bind mounts are skipped here.
+ */
+static bool nz_ns_has_module_source(struct mnt_namespace *ns) {
+    struct mount *mnt;
+    unsigned long flags;
+    char cached[64];
+    unsigned long scanned = 0;
+    int state;
+
+    if (!*nz_root_manager) return true;
+
+    state = atomic_read(&nz_ksu_source_state);
+    spin_lock_irqsave(&nz_ksu_source_lock, flags);
+    strscpy(cached, nz_ksu_source_cache, sizeof(cached));
+    spin_unlock_irqrestore(&nz_ksu_source_lock, flags);
+
+    list_for_each_entry(mnt, &ns->list, mnt_list) {
+        const char *source = mnt->mnt_devname;
+
+        scanned++;
+        if (nz_source_is_module(source)) goto found;
+        if (state == NZ_KSU_SOURCE_PRESENT && source && !strcmp(source, cached))
+            goto found;
+        if (source && nz_starts_with(source, "/dev/block/loop"))
+            goto found;
+        if (mnt->mnt.mnt_sb && mnt->mnt.mnt_root &&
+            mnt->mnt.mnt_root != mnt->mnt.mnt_sb->s_root &&
+            nz_dentry_under_name(mnt->mnt.mnt_root, "modules", "adb"))
+            goto found;
+        if (nz_mountpoint_names_modules(mnt)) goto found;
+    }
+    if (READ_ONCE(nz_guard_stats)) atomic64_add(scanned, &nz_scanned_mounts);
+    return false;
+found:
+    if (READ_ONCE(nz_guard_stats)) atomic64_add(scanned, &nz_scanned_mounts);
+    return true;
 }
 
 static bool nz_is_stacked_root_mount(struct mount *root, struct mount *target) {
@@ -1139,8 +1290,32 @@ static bool nz_subtree_has_locked(struct mount *root) {
 static void nz_find_ksu_loop_source(struct mnt_namespace *ns, char *path_buf,
                                     char *ksu_source, size_t ksu_source_size) {
     struct mount *mnt;
+    int state;
 
     ksu_source[0] = '\0';
+    state = atomic_read(&nz_ksu_source_state);
+    if (state == NZ_KSU_SOURCE_ABSENT) return;
+    if (state == NZ_KSU_SOURCE_PRESENT) {
+        unsigned long flags;
+        bool cache_hit = false;
+
+        spin_lock_irqsave(&nz_ksu_source_lock, flags);
+        strscpy(ksu_source, nz_ksu_source_cache, ksu_source_size);
+        spin_unlock_irqrestore(&nz_ksu_source_lock, flags);
+
+        if (ksu_source[0]) {
+            list_for_each_entry(mnt, &ns->list, mnt_list) {
+                if (mnt->mnt_devname && !strcmp(mnt->mnt_devname, ksu_source)) {
+                    cache_hit = true;
+                    break;
+                }
+            }
+        }
+        if (cache_hit) return;
+        ksu_source[0] = '\0';
+        atomic_set(&nz_ksu_source_state, NZ_KSU_SOURCE_UNKNOWN);
+    }
+
     list_for_each_entry(mnt, &ns->list, mnt_list) {
         struct path path;
         char *name;
@@ -1158,6 +1333,16 @@ static void nz_find_ksu_loop_source(struct mnt_namespace *ns, char *path_buf,
             break;
         }
     }
+
+    if (ksu_source[0]) {
+        nz_cache_ksu_source(ksu_source);
+        atomic_set(&nz_ksu_source_state, NZ_KSU_SOURCE_PRESENT);
+    }
+    /*
+     * Do not latch ABSENT on a miss: early in copy_mnt_ns the loop-backed
+     * /data/adb/modules mount may not exist yet. Stay UNKNOWN so later
+     * namespaces re-probe instead of permanently disabling detection.
+     */
 }
 
 /*
@@ -1166,6 +1351,10 @@ static void nz_find_ksu_loop_source(struct mnt_namespace *ns, char *path_buf,
  * d_absolute_path()/d_path() take mount_lock internally, so this phase must
  * not hold mount_lock.
  */
+static bool nz_mountpoint_names_modules(const struct mount *mnt) {
+    return nz_dentry_under_name(READ_ONCE(mnt->mnt_mountpoint), "modules", NULL);
+}
+
 static unsigned int nz_collect_candidates(struct mnt_namespace *ns,
                                           struct mount **candidates,
                                           unsigned int capacity,
@@ -1207,7 +1396,7 @@ static unsigned int nz_collect_candidates(struct mnt_namespace *ns,
             }
         }
 
-        if (!matched) {
+        if (!matched && nz_mountpoint_names_modules(mnt)) {
             struct path mount_path_obj = {
                 .mnt = &mnt->mnt,
                 .dentry = mnt->mnt.mnt_root,
@@ -1231,6 +1420,7 @@ static unsigned int nz_collect_candidates(struct mnt_namespace *ns,
         candidates[count++] = mnt;
     }
 
+    if (READ_ONCE(nz_guard_stats)) atomic64_add(count, &nz_candidate_mounts);
     return count;
 }
 
@@ -1317,6 +1507,8 @@ static int nz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
     unsigned int capacity;
     unsigned int count;
     unsigned int pass;
+    u64 start_ns;
+    u32 elapsed_us;
     bool root_shared = false;
     bool completed = false;
     bool truncated = false;
@@ -1328,14 +1520,31 @@ static int nz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
         return 0;
     }
 
+    start_ns = READ_ONCE(nz_guard_stats) ? ktime_get_ns() : 0;
+
     if (!do_unmount) {
         bool ignored_root_shared = false;
 
+        atomic64_inc(&nz_guarded_namespaces);
         if (do_privatize)
             nz_privatize_and_filter(ns, NULL, 0, true, false,
                                     &ignored_root_shared);
         *normalized = true;
+        if (start_ns)
+            nz_note_guard_ns((u32) div_u64(ktime_get_ns() - start_ns,
+                                          NSEC_PER_USEC));
         return 0;
+    }
+
+    if (!nz_ns_has_module_source(ns)) {
+        bool ignored_root_shared = false;
+
+        atomic64_inc(&nz_skipped_no_candidates);
+        if (do_privatize)
+            nz_privatize_and_filter(ns, NULL, 0, true, false,
+                                    &ignored_root_shared);
+        *normalized = true;
+        goto out;
     }
 
     capacity = min_t(unsigned int, ns->mounts + 1, NZ_MAX_CANDIDATES);
@@ -1350,6 +1559,8 @@ static int nz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
             goto out;
         }
     }
+
+    atomic64_inc(&nz_guarded_namespaces);
 
     /* Cache KernelSU loop source once before pass 0 detaches /data/adb/modules. */
     nz_find_ksu_loop_source(ns, path_buf, ksu_source, sizeof(ksu_source));
@@ -1415,6 +1626,10 @@ static int nz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
 
 out:
     kfree(candidates);
+    if (start_ns) {
+        elapsed_us = (u32) div_u64(ktime_get_ns() - start_ns, NSEC_PER_USEC);
+        nz_note_guard_ns(elapsed_us);
+    }
     return ret;
 }
 
@@ -1426,9 +1641,24 @@ static bool nz_ns_has_user_storage_locked(struct mnt_namespace *ns, char *buf) {
             .mnt = &m->mnt,
             .dentry = m->mnt.mnt_root,
         };
+        const char *source = m->mnt_devname;
         char *name;
 
         if (!path.dentry) continue;
+        /*
+         * User storage is served from tmpfs/sdcardfs/fuse/overlay, /data/media,
+         * or a block device (or empty source). Skipping other sources keeps this
+         * precheck from turning into a full d_path() sweep of system mounts.
+         */
+        if (source && *source &&
+            !nz_starts_with(source, "tmpfs") &&
+            !nz_starts_with(source, "sdcardfs") &&
+            !nz_starts_with(source, "fuse") &&
+            !nz_starts_with(source, "/dev/fuse") &&
+            !nz_starts_with(source, "/data/media") &&
+            !nz_starts_with(source, "overlay") &&
+            !nz_starts_with(source, "/dev/block/"))
+            continue;
         name = nz_format_mount_path(&path, buf, PATH_MAX);
         if (IS_ERR(name)) continue;
 
@@ -1979,6 +2209,7 @@ int nz_mnt_guard_format_status(struct nz_strbuf *sb) {
     bool takeover;
     unsigned long flags;
     unsigned int exempt_cnt;
+    unsigned int bucket;
     pid_t last_pid;
     uid_t last_uid;
     char last_comm[TASK_COMM_LEN];
@@ -2023,6 +2254,28 @@ int nz_mnt_guard_format_status(struct nz_strbuf *sb) {
                  nz_expose_addresses ? "resolved" : "hidden");
     nz_sb_printf(sb, "calls=%llu\n", atomic64_read(&nz_calls));
     nz_sb_printf(sb, "namespaces=%llu\n", atomic64_read(&nz_namespaces));
+    nz_sb_printf(sb, "guarded_namespaces=%llu\n",
+                 atomic64_read(&nz_guarded_namespaces));
+    nz_sb_printf(sb, "scanned_mounts=%llu\n",
+                 atomic64_read(&nz_scanned_mounts));
+    nz_sb_printf(sb, "candidate_mounts=%llu\n",
+                 atomic64_read(&nz_candidate_mounts));
+    nz_sb_printf(sb, "skipped_no_candidates=%llu\n",
+                 atomic64_read(&nz_skipped_no_candidates));
+    nz_sb_printf(sb, "guard_ns=%llu\n", atomic64_read(&nz_guard_ns));
+    nz_sb_printf(sb, "guard_ns_total_us=%llu\n",
+                 atomic64_read(&nz_guard_ns_total_us));
+    nz_sb_printf(sb, "guard_ns_max_us=%llu\n",
+                 atomic64_read(&nz_guard_ns_max_us));
+    nz_sb_printf(sb, "guard_ns_hist=");
+    for (bucket = 0; bucket < NZ_LATENCY_BUCKETS; bucket++) {
+        nz_sb_printf(sb, "%s%llu", bucket ? "," : "",
+                     atomic64_read(&nz_guard_ns_hist[bucket]));
+    }
+    nz_sb_printf(sb, "\n");
+    nz_sb_printf(sb, "last_guard_pid=%d\n", atomic_read(&nz_last_guard_pid));
+    nz_sb_printf(sb, "last_guard_us=%d\n", atomic_read(&nz_last_guard_us));
+    nz_sb_printf(sb, "guard_stats=%u\n", READ_ONCE(nz_guard_stats) ? 1 : 0);
     nz_sb_printf(sb, "mounts_privatized=%llu\n", atomic64_read(&nz_privatized));
     nz_sb_printf(sb, "normalize_failures=%llu\n",
                  atomic64_read(&nz_normalize_failures));
@@ -2114,6 +2367,22 @@ int nz_mnt_guard_handle_cmd(char *cmd) {
     } else if (!strcmp(cmd, "policy_reset")) {
         WRITE_ONCE(nz_policy_synced, false);
         nz_uid_clear_exempt();
+    } else if (!strcmp(cmd, "guard_stats on") || !strcmp(cmd, "guard_stats=1")) {
+        WRITE_ONCE(nz_guard_stats, true);
+    } else if (!strcmp(cmd, "guard_stats off") || !strcmp(cmd, "guard_stats=0")) {
+        WRITE_ONCE(nz_guard_stats, false);
+    } else if (!strcmp(cmd, "guard_stats reset")) {
+        atomic64_set(&nz_guarded_namespaces, 0);
+        atomic64_set(&nz_scanned_mounts, 0);
+        atomic64_set(&nz_candidate_mounts, 0);
+        atomic64_set(&nz_skipped_no_candidates, 0);
+        atomic64_set(&nz_guard_ns, 0);
+        atomic64_set(&nz_guard_ns_total_us, 0);
+        atomic64_set(&nz_guard_ns_max_us, 0);
+        for (unsigned int bucket = 0; bucket < NZ_LATENCY_BUCKETS; bucket++)
+            atomic64_set(&nz_guard_ns_hist[bucket], 0);
+        atomic_set(&nz_last_guard_pid, 0);
+        atomic_set(&nz_last_guard_us, 0);
     } else {
         return -EINVAL;
     }

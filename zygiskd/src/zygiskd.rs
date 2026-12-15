@@ -33,10 +33,11 @@ use std::{
     sync::mpsc::{self, SyncSender, TrySendError},
     sync::{Arc, Mutex, OnceLock, RwLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const REQUEST_WORKERS: usize = 4;
+const REQUEST_WORKERS_MIN: usize = 8;
+const REQUEST_WORKERS_MAX: usize = 16;
 const REQUEST_QUEUE_SIZE: usize = 128;
 const REQUEST_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const COMPANION_INIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +49,65 @@ const CACHE_NAMESPACE_CLEAN_BY_KERNEL: u8 = 4;
 struct Request {
     action: DaemonSocketAction,
     stream: UnixStream,
+    enqueued_at: Instant,
+}
+
+struct RequestQueue {
+    sender: SyncSender<Request>,
+}
+
+#[derive(Clone)]
+struct RequestStats {
+    queued: Arc<AtomicU64>,
+    dequeued: Arc<AtomicU64>,
+    rejected: Arc<AtomicU64>,
+    wait_ms_total: Arc<AtomicU64>,
+    wait_ms_max: Arc<AtomicU64>,
+}
+
+impl RequestStats {
+    fn new() -> Self {
+        Self {
+            queued: Arc::new(AtomicU64::new(0)),
+            dequeued: Arc::new(AtomicU64::new(0)),
+            rejected: Arc::new(AtomicU64::new(0)),
+            wait_ms_total: Arc::new(AtomicU64::new(0)),
+            wait_ms_max: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.queued.load(Ordering::Relaxed),
+            self.dequeued.load(Ordering::Relaxed),
+            self.rejected.load(Ordering::Relaxed),
+            self.wait_ms_total.load(Ordering::Relaxed),
+            self.wait_ms_max.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record_wait_ms(&self, wait_ms: u64) {
+        self.wait_ms_total.fetch_add(wait_ms, Ordering::Relaxed);
+        let mut current = self.wait_ms_max.load(Ordering::Relaxed);
+        while wait_ms > current {
+            match self.wait_ms_max.compare_exchange_weak(
+                current,
+                wait_ms,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.dequeued.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl RequestQueue {
+    fn enqueue(&self, request: Request) -> Result<(), TrySendError<Request>> {
+        self.sender.try_send(request)
+    }
 }
 
 /// Represents a loaded Zygisk module.
@@ -91,6 +151,7 @@ struct AppContext {
     mount_manager: Arc<MountNamespaceManager>,
     mount_guard_policy: CleanupPolicy,
     zygote_generation: AtomicU64,
+    request_stats: RequestStats,
     /// Companions spawned and not yet waited for. A companion is a child of a daemon
     /// that never exits, so one that exits stays a zombie until `reap_companions` runs.
     pending_companions: Mutex<Vec<Child>>,
@@ -161,7 +222,7 @@ impl AppContext {
         // The status readout is written from what the daemon reports, so a refreshed set
         // has to be reported again or the module list the user sees keeps naming the one
         // the daemon served at startup.
-        if let Err(e) = send_startup_info(&modules) {
+        if let Err(e) = send_startup_info(&modules, &self.request_stats) {
             warn!("Failed to report the refreshed module list: {:?}", e);
         }
         // The previous snapshot is dropped once the last in-flight reader releases it,
@@ -196,23 +257,25 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
         warn!("Starting with no modules: {:?}", e);
         Vec::new()
     });
-    send_startup_info(&modules)?;
-
     let mount_manager = Arc::new(MountNamespaceManager::new());
     mount_guard::sync_app_profiles();
     let mount_guard_policy = CleanupPolicy::load();
     let mount_guard = mount_guard::evaluate(mount_guard_policy);
     info!("mount guard: {}", mount_guard.summary());
+    let request_stats = RequestStats::new();
+    send_startup_info(&modules, &request_stats)?;
     let context = Arc::new(AppContext {
         modules: RwLock::new(Arc::new(modules)),
         ignore_disable: AtomicBool::new(false),
         mount_manager,
         mount_guard_policy,
         zygote_generation: AtomicU64::new(0),
+        request_stats: request_stats.clone(),
         pending_companions: Mutex::new(Vec::new()),
     });
     let listener = create_daemon_socket()?;
-    let requests = start_request_workers(&context)?;
+    let requests = start_request_workers(&context, &request_stats)?;
+    start_stats_reporter(&context);
 
     info!("Daemon listening on {}", DAEMON_SOCKET_PATH.get().unwrap());
 
@@ -227,30 +290,88 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn start_request_workers(context: &Arc<AppContext>) -> Result<SyncSender<Request>> {
-    let (sender, receiver) = mpsc::sync_channel(REQUEST_QUEUE_SIZE);
+fn request_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(REQUEST_WORKERS_MIN)
+        .clamp(REQUEST_WORKERS_MIN, REQUEST_WORKERS_MAX)
+}
+
+fn start_request_workers(
+    context: &Arc<AppContext>,
+    stats: &RequestStats,
+) -> Result<RequestQueue> {
+    let (sender, receiver) = mpsc::sync_channel::<Request>(REQUEST_QUEUE_SIZE);
     let receiver = Arc::new(Mutex::new(receiver));
-    for index in 0..REQUEST_WORKERS {
+    let worker_count = request_worker_count();
+    for index in 0..worker_count {
         let receiver = Arc::clone(&receiver);
         let context = Arc::clone(context);
+        let stats = stats.clone();
         thread::Builder::new()
             .name(format!("zygiskd-ipc-{index}"))
             .spawn(move || {
                 loop {
                     let request = receiver.lock().unwrap().recv();
                     let Ok(request) = request else { break };
+                    stats.record_wait_ms(request.enqueued_at.elapsed().as_millis() as u64);
                     run_request(request, &context);
                 }
             })?;
     }
-    Ok(sender)
+    Ok(RequestQueue {
+        sender,
+    })
+}
+
+fn start_stats_reporter(context: &Arc<AppContext>) {
+    let context = Arc::clone(context);
+    if let Err(e) = thread::Builder::new()
+        .name("zygiskd-stats".to_owned())
+        .spawn(move || {
+            let mut last = context.request_stats.snapshot();
+            let mut last_report = Instant::now();
+            let mut failed_warned = false;
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                let current = context.request_stats.snapshot();
+                if current == last {
+                    continue;
+                }
+                let last_queue_len = last.0.saturating_sub(last.1);
+                let queue_len = current.0.saturating_sub(current.1);
+                let urgent = current.2 != last.2
+                    || (queue_len >= 4) != (last_queue_len >= 4)
+                    || current.4.saturating_sub(last.4) >= 50;
+                if !urgent && last_report.elapsed() < Duration::from_secs(30) {
+                    continue;
+                }
+                let modules = context.modules();
+                match send_startup_info(&modules, &context.request_stats) {
+                    Ok(()) => {
+                        last = current;
+                        last_report = Instant::now();
+                        failed_warned = false;
+                    }
+                    Err(e) => {
+                        if !failed_warned {
+                            warn!("Failed to report worker stats: {e:#}");
+                            failed_warned = true;
+                        }
+                    }
+                }
+            }
+        })
+    {
+        warn!("Failed to spawn stats reporter thread: {e:#}");
+    }
 }
 
 /// Handles a single incoming connection from Zygisk.
 fn handle_connection(
     mut stream: UnixStream,
     context: &Arc<AppContext>,
-    requests: &SyncSender<Request>,
+    requests: &RequestQueue,
 ) -> Result<()> {
     // Only root and system may talk to the daemon: zygote (uid 0) throughout injection and
     // the pre-specialization window, a late-injected system_server (uid 1000), and the root
@@ -298,77 +419,7 @@ fn handle_connection(
         // Keep control actions in accept order. Namespace caching must complete before
         // subsequent app requests, and refresh acknowledges the published snapshot.
         DaemonSocketAction::CacheMountNamespace => {
-            let pid = stream.read_u32()? as i32;
-            let guard = mount_guard::evaluate(context.mount_guard_policy);
-            let clean_by_kernel = guard.takeover;
-            // Report each namespace separately, and never publish a capture that was not
-            // proven: a caller that only received one of the two must not conclude that
-            // the clean view exists.
-            //
-            // When the kernel guard owns cleanup, do not spend a helper process building
-            // a clean view that the loader will never request.
-            let clean = if clean_by_kernel {
-                None
-            } else {
-                Some(
-                    context
-                        .mount_manager
-                        .save_mount_namespace(pid, MountNamespace::Clean),
-                )
-            };
-            let root = context
-                .mount_manager
-                .save_mount_namespace(pid, MountNamespace::Root);
-            if let Some(Err(e)) = &clean {
-                warn!("Clean mount namespace is unavailable: {e:#}");
-            }
-            if let Err(e) = &root {
-                warn!("Root mount namespace is unavailable: {e:#}");
-            }
-            // The first capture of a boot runs before vold mounts the primary user's
-            // storage; publishing that view would hide internal storage from every app.
-            // Keep the platform view for now and publish a clean one once it settles.
-            if !clean_by_kernel
-                && clean.as_ref().is_some_and(|value| value.is_err())
-            {
-                if let Some(generation) = context.mount_manager.begin_retry() {
-                    let manager = Arc::clone(&context.mount_manager);
-                    let spawned = thread::Builder::new()
-                        .name("mount-retry".to_owned())
-                        .spawn(move || {
-                            for _ in 0..120 {
-                                std::thread::sleep(Duration::from_millis(500));
-                                if !manager.retry_active(generation) {
-                                    break;
-                                }
-                                if manager
-                                    .save_clean_for_generation(pid, generation)
-                                    .is_ok()
-                                {
-                                    info!(
-                                        "clean mount namespace published after the platform view settled"
-                                    );
-                                    break;
-                                }
-                            }
-                            manager.end_retry(generation);
-                        });
-                    if let Err(e) = spawned {
-                        context.mount_manager.end_retry(generation);
-                        warn!("cannot start the mount namespace retry: {}", e);
-                    }
-                }
-            }
-            let mut status = 0u8;
-            if clean_by_kernel {
-                status |= CACHE_NAMESPACE_CLEAN_BY_KERNEL;
-            } else if clean.as_ref().is_some_and(|value| value.is_ok()) {
-                status |= CACHE_NAMESPACE_CLEAN;
-            }
-            if root.is_ok() {
-                status |= CACHE_NAMESPACE_ROOT;
-            }
-            stream.write_u8(status)?;
+            handle_cache_mount_namespace(&mut stream, context)?;
         }
         DaemonSocketAction::CleanNamespace => {
             let pid = stream.read_u32()? as i32;
@@ -480,13 +531,33 @@ fn handle_connection(
         | DaemonSocketAction::ReadModules
         | DaemonSocketAction::ReadModulesBatch
         | DaemonSocketAction::UpdateMountNamespace
-        | DaemonSocketAction::GetModuleDir => match requests.try_send(Request { action, stream }) {
-            Ok(()) => (),
-            Err(TrySendError::Full(_)) => bail!("IPC queue full for {action:?}"),
-            Err(TrySendError::Disconnected(_)) => bail!("IPC workers stopped"),
-        },
+        | DaemonSocketAction::GetModuleDir => {
+            enqueue_request(requests, &context.request_stats, Request {
+                action,
+                stream,
+                enqueued_at: Instant::now(),
+            })?;
+        }
     }
     Ok(())
+}
+
+fn enqueue_request(queue: &RequestQueue, stats: &RequestStats, request: Request) -> Result<()> {
+    let action = request.action;
+    stats.queued.fetch_add(1, Ordering::Relaxed);
+    match queue.enqueue(request) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => {
+            stats.queued.fetch_sub(1, Ordering::Relaxed);
+            stats.rejected.fetch_add(1, Ordering::Relaxed);
+            bail!("IPC queue full for {action:?}")
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            stats.queued.fetch_sub(1, Ordering::Relaxed);
+            stats.rejected.fetch_add(1, Ordering::Relaxed);
+            bail!("IPC workers stopped for {action:?}")
+        }
+    }
 }
 
 fn start_external_request(
@@ -495,13 +566,32 @@ fn start_external_request(
     context: &Arc<AppContext>,
 ) -> Result<()> {
     let context = Arc::clone(context);
-    thread::Builder::new().spawn(move || run_request(Request { action, stream }, &context))?;
+    thread::Builder::new().spawn(move || {
+        run_request(
+            Request {
+                action,
+                stream,
+                enqueued_at: Instant::now(),
+            },
+            &context,
+        )
+    })?;
     Ok(())
 }
 
-fn run_request(Request { action, mut stream }: Request, context: &AppContext) {
+fn run_request(
+    Request {
+        action,
+        mut stream,
+        enqueued_at: _,
+    }: Request,
+    context: &AppContext,
+) {
     let result = match action {
         DaemonSocketAction::GetProcessFlags => handle_get_process_flags(&mut stream),
+        DaemonSocketAction::CacheMountNamespace => {
+            handle_cache_mount_namespace(&mut stream, context)
+        }
         DaemonSocketAction::ReadModules => handle_read_modules(&mut stream, context),
         DaemonSocketAction::ReadModulesBatch => handle_read_modules_batch(&mut stream, context),
         DaemonSocketAction::UpdateMountNamespace => {
@@ -511,7 +601,10 @@ fn run_request(Request { action, mut stream }: Request, context: &AppContext) {
         DaemonSocketAction::RequestCompanionSocket => {
             handle_request_companion_socket(&mut stream, context)
         }
-        _ => unreachable!(),
+        other => {
+            warn!("Unexpected queued daemon action: {other:?}");
+            Ok(())
+        }
     };
     if let Err(e) = result {
         warn!("Error handling daemon action {action:?}: {e:#}");
@@ -543,30 +636,53 @@ fn initialize_globals(tmp_path: Option<&str>) -> Result<()> {
 }
 
 /// Sends initial status information to the controller.
-fn send_startup_info(modules: &[Module]) -> Result<()> {
+fn send_startup_info(modules: &[Module], request_stats: &RequestStats) -> Result<()> {
     let mut msg = Vec::<u8>::new();
+    let (queued, dequeued, rejected, wait_ms_total, wait_ms_max) = request_stats.snapshot();
+    let queue_len = queued.saturating_sub(dequeued);
+    let worker_emoji = if rejected > 0 { "⚠️" } else { "😋" };
     let info = match root_impl::get() {
         root_impl::RootImpl::APatch
         | root_impl::RootImpl::KernelSU
         | root_impl::RootImpl::Magisk => {
             msg.extend_from_slice(&constants::DAEMON_SET_INFO.to_le_bytes());
-            let module_names: Vec<_> = modules.iter().map(|m| m.name.as_str()).collect();
+            let module_names: Vec<_> = modules
+                .iter()
+                .map(|m| format!("😋 {}", m.name))
+                .collect();
             // Indented one level, to stand as its own block in the status readout, with
             // module names one level deeper again under their count.
             if !module_names.is_empty() {
                 format!(
-                    "\tRoot: {:?}\n\tModules ({}):\n\t\t{}",
+                    "\tRoot: 😋 {:?}\n\tModules ({}):\n\t\t{}\n\tWorkers: {} queued={} dequeued={} queue_len={} rejected={} wait_ms={} wait_max_ms={}",
                     root_impl::get(),
                     modules.len(),
-                    module_names.join("\n\t\t")
+                    module_names.join("\n\t\t"),
+                    worker_emoji,
+                    queued,
+                    dequeued,
+                    queue_len,
+                    rejected,
+                    wait_ms_total,
+                    wait_ms_max,
                 )
             } else {
-                format!("\tRoot: {:?}", root_impl::get())
+                format!(
+                    "\tRoot: 😋 {:?}\n\tWorkers: {} queued={} dequeued={} queue_len={} rejected={} wait_ms={} wait_max_ms={}",
+                    root_impl::get(),
+                    worker_emoji,
+                    queued,
+                    dequeued,
+                    queue_len,
+                    rejected,
+                    wait_ms_total,
+                    wait_ms_max,
+                )
             }
         }
         _ => {
             msg.extend_from_slice(&constants::DAEMON_SET_ERROR_INFO.to_le_bytes());
-            format!("\t\tInvalid root implementation: {:?}", root_impl::get())
+            format!("\t\t❌ Invalid root implementation: {:?}", root_impl::get())
         }
     };
     msg.extend_from_slice(&(info.len() as u32 + 1).to_le_bytes());
@@ -814,6 +930,79 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 
 // --- Action Handlers ---
 
+fn handle_cache_mount_namespace(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
+    let pid = stream.read_u32()? as i32;
+    let guard = mount_guard::evaluate(context.mount_guard_policy);
+    let clean_by_kernel = guard.takeover;
+    // Report each namespace separately, and never publish a capture that was not
+    // proven: a caller that only received one of the two must not conclude that
+    // the clean view exists.
+    //
+    // When the kernel guard owns cleanup, do not spend a helper process building
+    // a clean view that the loader will never request.
+    let clean = if clean_by_kernel {
+        None
+    } else {
+        Some(
+            context
+                .mount_manager
+                .save_mount_namespace(pid, MountNamespace::Clean),
+        )
+    };
+    let root = context
+        .mount_manager
+        .save_mount_namespace(pid, MountNamespace::Root);
+    if let Some(Err(e)) = &clean {
+        warn!("Clean mount namespace is unavailable: {e:#}");
+    }
+    if let Err(e) = &root {
+        warn!("Root mount namespace is unavailable: {e:#}");
+    }
+    // The first capture of a boot runs before vold mounts the primary user's
+    // storage; publishing that view would hide internal storage from every app.
+    // Keep the platform view for now and publish a clean one once it settles.
+    if !clean_by_kernel && clean.as_ref().is_some_and(|value| value.is_err()) {
+        if let Some(generation) = context.mount_manager.begin_retry() {
+            let manager = Arc::clone(&context.mount_manager);
+            let spawned = thread::Builder::new()
+                .name("mount-retry".to_owned())
+                .spawn(move || {
+                    for _ in 0..120 {
+                        std::thread::sleep(Duration::from_millis(500));
+                        if !manager.retry_active(generation) {
+                            break;
+                        }
+                        if manager
+                            .save_clean_for_generation(pid, generation)
+                            .is_ok()
+                        {
+                            info!(
+                                "clean mount namespace published after the platform view settled"
+                            );
+                            break;
+                        }
+                    }
+                    manager.end_retry(generation);
+                });
+            if let Err(e) = spawned {
+                context.mount_manager.end_retry(generation);
+                warn!("cannot start the mount namespace retry: {}", e);
+            }
+        }
+    }
+    let mut status = 0u8;
+    if clean_by_kernel {
+        status |= CACHE_NAMESPACE_CLEAN_BY_KERNEL;
+    } else if clean.as_ref().is_some_and(|value| value.is_ok()) {
+        status |= CACHE_NAMESPACE_CLEAN;
+    }
+    if root.is_ok() {
+        status |= CACHE_NAMESPACE_ROOT;
+    }
+    stream.write_u8(status)?;
+    Ok(())
+}
+
 fn handle_get_process_flags(stream: &mut UnixStream) -> Result<()> {
     let uid = stream.read_u32()? as i32;
     let flags = compute_process_flags(uid);
@@ -1052,25 +1241,29 @@ mod tests {
             mount_manager: Arc::new(MountNamespaceManager::new()),
             mount_guard_policy: CleanupPolicy::Auto,
             zygote_generation: AtomicU64::new(0),
+            request_stats: RequestStats::new(),
             pending_companions: Mutex::new(Vec::new()),
         }
     }
 
     #[test]
     fn stalled_namespace_request_leaves_another_worker_available() -> Result<()> {
-        let requests = start_request_workers(&Arc::new(context(Vec::new())))?;
+        let context = Arc::new(context(Vec::new()));
+        let requests = start_request_workers(&context, &context.request_stats)?;
         let (_idle_client, stream) = UnixStream::pair()?;
         stream.set_read_timeout(Some(REQUEST_IO_TIMEOUT))?;
-        requests.send(Request {
+        requests.enqueue(Request {
             action: DaemonSocketAction::UpdateMountNamespace,
             stream,
+            enqueued_at: Instant::now(),
         })?;
 
         let (mut client, stream) = UnixStream::pair()?;
         client.set_read_timeout(Some(Duration::from_millis(500)))?;
-        requests.send(Request {
+        requests.enqueue(Request {
             action: DaemonSocketAction::ReadModulesBatch,
             stream,
+            enqueued_at: Instant::now(),
         })?;
         assert_eq!(client.read_usize()?, 0);
         Ok(())

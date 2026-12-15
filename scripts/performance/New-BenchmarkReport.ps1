@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDirectory,
     [Parameter(Mandatory)][string]$OutputPath
@@ -337,6 +337,10 @@ foreach ($variant in $variants) {
         $variant.Name,
         (Format-Integer -Value (& $get $delta "calls")),
         (Format-Integer -Value (& $get $delta "namespaces")),
+        (Format-Integer -Value (& $get $delta "skipped_no_candidates")),
+        (Format-Integer -Value (& $get $delta "guarded_namespaces")),
+        (Format-Integer -Value (& $get $delta "guard_ns")),
+        (Format-Integer -Value (& $get $delta "guard_ns_total_us")),
         (Format-Integer -Value (& $get $delta "mounts_removed")),
         (Format-Integer -Value (& $get $delta "unmount_failures")),
         (Format-Integer -Value (& $get $delta "residual_mounts")),
@@ -452,7 +456,8 @@ if (($userland) -and ($defaultVariant)) {
         $conclusionLines.Add(('- `/proc/self/maps` 读取中位数：`userland` {0} µs，`lkm-default` {1} µs。' -f (Format-Number -Value $baseMaps.P50 -Decimals 1), (Format-Number -Value $targetMaps.P50 -Decimals 1)))
     }
 }
-$conclusionLines.Add('- 当前构建没有暴露 `copy_mnt_ns` 单次耗时直方图；本报告用 `mnt_guard` 计数器增量和应用冷启动差值定位成本，直方图属于后续 `perf(mnt_guard)` 改动。')
+$guardStatsEnabled = [bool]($run.Parameters -and $run.Parameters.PSObject.Properties["GuardStats"] -and $run.Parameters.GuardStats)
+$conclusionLines.Add(('- `guard_stats` 采集：{0}（开启 `guard_stats=1` 时，`mnt_guard` 状态会额外暴露 `guard_ns`、`guard_ns_total_us`、`guard_ns_max_us` 和 12 桶 `guard_ns_hist`；未开启时这些耗时字段保持为 0）。' -f $(if ($guardStatsEnabled) { '已开启 (`-GuardStats`)' } else { '未开启（未使用 `-GuardStats`）' })))
 $conclusionLines.Add(('- 原始数据位于 `{0}`，应用原始输出、boot logcat、内核状态和每个变体的 JSON 都保留在该目录。' -f $runDir))
 
 $lines = [System.Collections.Generic.List[string]]::new()
@@ -541,7 +546,7 @@ $lines.Add("## 内核计数增量")
 $lines.Add("")
 $lines.Add('下表是每个变体在应用批次前后的计数增量；`userland` 没有加载内核模块，因此显示 `—`。')
 $lines.Add("")
-$lines.Add((New-MarkdownTable -Headers @("变体", "mnt_guard calls", "namespaces", "mounts_removed", "unmount_failures", "residual_mounts", "deferred_normalized", "lifecycle fork", "lifecycle exec", "lifecycle dropped") -Rows $kernelRows) -join "`n")
+$lines.Add((New-MarkdownTable -Headers @("变体", "mnt_guard calls", "namespaces", "skipped_no_candidates", "guarded_namespaces", "guard_ns", "guard_ns_total_us", "mounts_removed", "unmount_failures", "residual_mounts", "deferred_normalized", "lifecycle fork", "lifecycle exec", "lifecycle dropped") -Rows $kernelRows) -join "`n")
 $lines.Add("")
 $lines.Add("## 结论")
 $lines.Add("")
@@ -550,7 +555,8 @@ $lines.Add("")
 $lines.Add("## 复现")
 $lines.Add("")
 $lines.Add('```powershell')
-$lines.Add(".\scripts\performance\Invoke-Benchmark.ps1 -Device $($run.Device) -SkipBuild")
+$reproGuardFlag = if ($guardStatsEnabled) { " -GuardStats" } else { "" }
+$lines.Add(".\scripts\performance\Invoke-Benchmark.ps1 -Device $($run.Device) -SkipBuild$reproGuardFlag")
 $lines.Add(".\scripts\performance\New-BenchmarkReport.ps1 -RunDirectory $runDir -OutputPath $OutputPath")
 $lines.Add('```')
 $lines.Add("")

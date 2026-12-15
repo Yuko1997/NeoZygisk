@@ -34,8 +34,11 @@
 #include <linux/fs.h>
 #include <linux/hashtable.h>
 #include <linux/kprobes.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/path.h>
 #include <linux/pid.h>
@@ -95,7 +98,33 @@ static struct work_struct nz_fd_put_work;
 
 static struct delayed_work nz_fd_gc_work;
 
+static bool nz_fd_probe_stats;
 static atomic_t nz_fd_rule_count = ATOMIC_INIT(0);
+static atomic64_t nz_fd_probe_calls = ATOMIC64_INIT(0);
+static atomic64_t nz_fd_probe_matches = ATOMIC64_INIT(0);
+static atomic64_t nz_fd_skipped_disabled = ATOMIC64_INIT(0);
+static atomic64_t nz_fd_skipped_no_rule = ATOMIC64_INIT(0);
+static atomic64_t nz_fd_skipped_not_fd_path = ATOMIC64_INIT(0);
+static atomic64_t nz_fd_probe_ns = ATOMIC64_INIT(0);
+static atomic64_t nz_fd_probe_total_us = ATOMIC64_INIT(0);
+static atomic64_t nz_fd_probe_max_us = ATOMIC64_INIT(0);
+static atomic_t nz_fd_last_pid = ATOMIC_INIT(0);
+static DEFINE_MUTEX(nz_fd_probe_lock);
+
+static void nz_fd_note_elapsed(u64 start_ns) {
+    u64 elapsed_us;
+
+    if (!start_ns) return;
+    elapsed_us = div_u64(ktime_get_ns() - start_ns, NSEC_PER_USEC);
+    atomic64_inc(&nz_fd_probe_ns);
+    atomic64_add(elapsed_us, &nz_fd_probe_total_us);
+    for (;;) {
+        s64 old = atomic64_read(&nz_fd_probe_max_us);
+        if ((s64) elapsed_us <= old ||
+            atomic64_cmpxchg(&nz_fd_probe_max_us, old, (s64) elapsed_us) == old)
+            break;
+    }
+}
 static atomic64_t nz_fd_hidden = ATOMIC64_INIT(0);
 static atomic64_t nz_fd_sanitized = ATOMIC64_INIT(0);
 static atomic64_t nz_fd_put_dropped = ATOMIC64_INIT(0);
@@ -402,22 +431,48 @@ static int nz_fd_link_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
     struct nz_fd_rule *rule;
     unsigned int fd = 0;
     int tgid = 0;
+    bool stats = READ_ONCE(nz_fd_probe_stats);
+    u64 start_ns = 0;
 
     inst->hide = false;
     inst->path = NULL;
 
-    if (!READ_ONCE(nz_fd_hide_enabled)) return 1;
-    if (atomic_read(&nz_fd_rule_count) == 0) return 1;
-    if (!dentry || !path) return 1;
+    if (!READ_ONCE(nz_fd_hide_enabled)) {
+        if (stats) {
+            atomic64_inc(&nz_fd_probe_calls);
+            atomic64_inc(&nz_fd_skipped_disabled);
+        }
+        return 1;
+    }
+    if (atomic_read(&nz_fd_rule_count) == 0) {
+        if (stats) {
+            atomic64_inc(&nz_fd_probe_calls);
+            atomic64_inc(&nz_fd_skipped_no_rule);
+        }
+        return 1;
+    }
+    if (stats) {
+        start_ns = ktime_get_ns();
+        atomic64_inc(&nz_fd_probe_calls);
+    }
+    if (!dentry || !path) {
+        nz_fd_note_elapsed(start_ns);
+        return 1;
+    }
 
-    if (kstrtouint(dentry->d_name.name, 10, &fd)) return 1;
+    if (kstrtouint(dentry->d_name.name, 10, &fd)) {
+        nz_fd_note_elapsed(start_ns);
+        return 1;
+    }
 
     rcu_read_lock();
     dir_fd = READ_ONCE(dentry->d_parent);
     dir_pid = dir_fd ? READ_ONCE(dir_fd->d_parent) : NULL;
     if (!dir_fd || !dir_pid || strcmp(dir_fd->d_name.name, "fd") != 0 ||
         kstrtoint(dir_pid->d_name.name, 10, &tgid) || tgid <= 0) {
+        if (stats) atomic64_inc(&nz_fd_skipped_not_fd_path);
         rcu_read_unlock();
+        nz_fd_note_elapsed(start_ns);
         return 1;
     }
 
@@ -436,13 +491,19 @@ static int nz_fd_link_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
     hash_for_each_possible_rcu(nz_fd_ht, rule, hnode, (u32) tgid) {
         if (rule->tgid == tgid && rule->fd == fd &&
             rule->tgid_pid && pid_task(rule->tgid_pid, PIDTYPE_PID) != NULL) {
+            if (stats) {
+                atomic64_inc(&nz_fd_probe_matches);
+                atomic_set(&nz_fd_last_pid, current->tgid);
+            }
             inst->hide = true;
             inst->path = path;
             rcu_read_unlock();
+            nz_fd_note_elapsed(start_ns);
             return 0;
         }
     }
     rcu_read_unlock();
+    nz_fd_note_elapsed(start_ns);
     return 1;
 }
 
@@ -500,6 +561,21 @@ int nz_fd_hide_format_status(struct nz_strbuf *sb) {
     nz_sb_printf(sb, "enabled=%u\n", READ_ONCE(nz_fd_hide_enabled) ? 1 : 0);
     nz_sb_printf(sb, "probe_active=%u\n", nz_fd_probe_active ? 1 : 0);
     nz_sb_printf(sb, "rules=%d\n", atomic_read(&nz_fd_rule_count));
+    nz_sb_printf(sb, "probe_calls=%llu\n", atomic64_read(&nz_fd_probe_calls));
+    nz_sb_printf(sb, "probe_matches=%llu\n", atomic64_read(&nz_fd_probe_matches));
+    nz_sb_printf(sb, "skipped_disabled=%llu\n",
+                 atomic64_read(&nz_fd_skipped_disabled));
+    nz_sb_printf(sb, "skipped_no_rule=%llu\n",
+                 atomic64_read(&nz_fd_skipped_no_rule));
+    nz_sb_printf(sb, "skipped_not_fd_path=%llu\n",
+                 atomic64_read(&nz_fd_skipped_not_fd_path));
+    nz_sb_printf(sb, "probe_stats=%u\n", READ_ONCE(nz_fd_probe_stats) ? 1 : 0);
+    nz_sb_printf(sb, "probe_ns=%llu\n", atomic64_read(&nz_fd_probe_ns));
+    nz_sb_printf(sb, "probe_total_us=%llu\n",
+                 atomic64_read(&nz_fd_probe_total_us));
+    nz_sb_printf(sb, "probe_max_us=%llu\n",
+                 atomic64_read(&nz_fd_probe_max_us));
+    nz_sb_printf(sb, "last_pid=%d\n", atomic_read(&nz_fd_last_pid));
     nz_sb_printf(sb, "hidden=%llu\n", atomic64_read(&nz_fd_hidden));
     nz_sb_printf(sb, "sanitized=%llu\n", atomic64_read(&nz_fd_sanitized));
     nz_sb_printf(sb, "put_dropped=%llu\n", atomic64_read(&nz_fd_put_dropped));
@@ -508,15 +584,63 @@ int nz_fd_hide_format_status(struct nz_strbuf *sb) {
     return 0;
 }
 
+static int nz_fd_register_probe_locked(void) {
+    int ret;
+
+    if (nz_fd_probe_active) return 0;
+    nz_fd_link_probe.kp.addr = NULL;
+    nz_fd_link_probe.kp.flags = 0;
+    ret = register_kretprobe(&nz_fd_link_probe);
+    if (ret) {
+        nz_fd_probe_active = false;
+        nz_pr_warn("neozygisk_fd_hide: proc_fd_link kretprobe unavailable: %d\n",
+                   ret);
+        return ret;
+    }
+    nz_fd_probe_active = true;
+    return 0;
+}
+
+static void nz_fd_unregister_probe_locked(void) {
+    if (nz_fd_probe_active) {
+        unregister_kretprobe(&nz_fd_link_probe);
+        nz_fd_probe_active = false;
+    }
+}
+
 int nz_fd_hide_handle_cmd(char *p) {
     char *tok;
 
     if (!READ_ONCE(nz_fd_active)) return -ENODEV;
 
     if (!strcmp(p, "on") || !strcmp(p, "enable=1")) {
-        WRITE_ONCE(nz_fd_hide_enabled, true);
+        int reg_ret;
+
+        mutex_lock(&nz_fd_probe_lock);
+        reg_ret = nz_fd_register_probe_locked();
+        WRITE_ONCE(nz_fd_hide_enabled, reg_ret == 0);
+        mutex_unlock(&nz_fd_probe_lock);
+        if (reg_ret) return reg_ret;
     } else if (!strcmp(p, "off") || !strcmp(p, "enable=0")) {
+        mutex_lock(&nz_fd_probe_lock);
         WRITE_ONCE(nz_fd_hide_enabled, false);
+        smp_mb();
+        nz_fd_unregister_probe_locked();
+        mutex_unlock(&nz_fd_probe_lock);
+    } else if (!strcmp(p, "probe_stats on") || !strcmp(p, "probe_stats=1")) {
+        WRITE_ONCE(nz_fd_probe_stats, true);
+    } else if (!strcmp(p, "probe_stats off") || !strcmp(p, "probe_stats=0")) {
+        WRITE_ONCE(nz_fd_probe_stats, false);
+    } else if (!strcmp(p, "probe_stats reset")) {
+        atomic64_set(&nz_fd_probe_calls, 0);
+        atomic64_set(&nz_fd_probe_matches, 0);
+        atomic64_set(&nz_fd_skipped_disabled, 0);
+        atomic64_set(&nz_fd_skipped_no_rule, 0);
+        atomic64_set(&nz_fd_skipped_not_fd_path, 0);
+        atomic64_set(&nz_fd_probe_ns, 0);
+        atomic64_set(&nz_fd_probe_total_us, 0);
+        atomic64_set(&nz_fd_probe_max_us, 0);
+        atomic_set(&nz_fd_last_pid, 0);
     } else if (!strcmp(p, "clear")) {
         nz_fd_clear_all();
     } else if (!strncmp(p, "clear_pid ", 10)) {
@@ -565,8 +689,6 @@ int nz_fd_hide_handle_cmd(char *p) {
 }
 
 int nz_fd_hide_init(void) {
-    int ret;
-
     if (nz_fd_active) return 0;
 
     hash_init(nz_fd_ht);
@@ -577,12 +699,13 @@ int nz_fd_hide_init(void) {
     nz_fd_put_tail = 0;
     nz_fd_put_count = 0;
 
-    ret = register_kretprobe(&nz_fd_link_probe);
-    if (ret) {
-        nz_fd_probe_active = false;
-        nz_pr_warn("neozygisk_fd_hide: proc_fd_link kretprobe unavailable: %d\n", ret);
-    } else {
-        nz_fd_probe_active = true;
+    if (READ_ONCE(nz_fd_hide_enabled)) {
+        int reg_ret;
+
+        mutex_lock(&nz_fd_probe_lock);
+        reg_ret = nz_fd_register_probe_locked();
+        if (reg_ret) WRITE_ONCE(nz_fd_hide_enabled, false);
+        mutex_unlock(&nz_fd_probe_lock);
     }
 
     WRITE_ONCE(nz_fd_active, true);
@@ -597,10 +720,9 @@ void nz_fd_hide_exit(void) {
     WRITE_ONCE(nz_fd_active, false);
     smp_mb();
 
-    if (nz_fd_probe_active) {
-        unregister_kretprobe(&nz_fd_link_probe);
-        nz_fd_probe_active = false;
-    }
+    mutex_lock(&nz_fd_probe_lock);
+    nz_fd_unregister_probe_locked();
+    mutex_unlock(&nz_fd_probe_lock);
     flush_work(&nz_fd_put_work);
 
     /* Cancel delayed GC only after all probes, tracepoints, and proc writers are gone. */

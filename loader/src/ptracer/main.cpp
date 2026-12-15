@@ -172,6 +172,7 @@ static int handle_ctl(int argc, char **argv);
 static int handle_stage(int argc, char **argv);
 static int handle_kernel_ping();
 static int handle_kernel_status();
+static int handle_kernel_cmd(int argc, char **argv);
 static int handle_version();
 
 // Global variable so our signal handler knows which PID to rescue. sig_atomic_t because
@@ -227,6 +228,8 @@ int main(int argc, char **argv) {
         return handle_kernel_ping();
     } else if (command == "kernel-status"sv) {
         return handle_kernel_status();
+    } else if (command == "kernel-cmd"sv) {
+        return handle_kernel_cmd(argc, argv);
     } else if (command == "help"sv || command == "-h"sv || command == "--help"sv) {
         print_usage(argv[0]);
         return EXIT_SUCCESS;
@@ -260,6 +263,9 @@ static void print_usage(const char *tool_name) {
             "                               snapshot before attaching, and optionally -i\n"
             "  kernel-ping                  check whether the kernel ctl channel is active\n"
             "  kernel-status                print kernel module status via the ctl channel\n"
+            "  kernel-cmd <target> <cmd>    send one control command to a kernel feature\n"
+            "                               targets: lifecycle, path_hide, mnt_guard,\n"
+            "                               vma_hide, fd_hide\n"
             "  version                      print the version\n"
             "  help                         print this text\n"
             "\n"
@@ -482,17 +488,64 @@ static int handle_kernel_ping() {
 
 static int handle_kernel_status() {
     std::string out;
+    bool any_ok = false;
     if (kernel_ctl::read_status(NZ_CTL_TARGET_LIFECYCLE, out)) {
+        any_ok = true;
         printf("lifecycle:\n%s", out.c_str());
         if (out.empty() || out.back() != '\n') putchar('\n');
     }
     if (kernel_ctl::read_status(NZ_CTL_TARGET_PATH_HIDE, out)) {
+        any_ok = true;
         printf("path_hide:\n%s", out.c_str());
         if (out.empty() || out.back() != '\n') putchar('\n');
     }
     if (kernel_ctl::read_status(NZ_CTL_TARGET_MNT_GUARD, out)) {
+        any_ok = true;
         printf("mnt_guard:\n%s", out.c_str());
         if (out.empty() || out.back() != '\n') putchar('\n');
+    }
+    if (kernel_ctl::read_status(NZ_CTL_TARGET_VMA_HIDE, out)) {
+        any_ok = true;
+        printf("vma_hide:\n%s", out.c_str());
+        if (out.empty() || out.back() != '\n') putchar('\n');
+    }
+    if (kernel_ctl::read_status(NZ_CTL_TARGET_FD_HIDE, out)) {
+        any_ok = true;
+        printf("fd_hide:\n%s", out.c_str());
+        if (out.empty() || out.back() != '\n') putchar('\n');
+    }
+    return any_ok ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static int handle_kernel_cmd(int argc, char **argv) {
+    if (argc != 4) {
+        fprintf(stderr, "error: kernel-cmd needs a target and one command string\n");
+        return EXIT_FAILURE;
+    }
+    const std::string_view target_name(argv[2]);
+    uint32_t target;
+    if (target_name == "lifecycle"sv) {
+        target = NZ_CTL_TARGET_LIFECYCLE;
+    } else if (target_name == "path_hide"sv) {
+        target = NZ_CTL_TARGET_PATH_HIDE;
+    } else if (target_name == "mnt_guard"sv) {
+        target = NZ_CTL_TARGET_MNT_GUARD;
+    } else if (target_name == "vma_hide"sv) {
+        target = NZ_CTL_TARGET_VMA_HIDE;
+    } else if (target_name == "fd_hide"sv) {
+        target = NZ_CTL_TARGET_FD_HIDE;
+    } else {
+        fprintf(stderr, "error: unknown kernel-cmd target: '%s'\n", argv[2]);
+        return EXIT_FAILURE;
+    }
+    const std::string_view cmd(argv[3]);
+    if (cmd.empty() || cmd.size() >= 320) {
+        fprintf(stderr, "error: kernel-cmd command must be 1..319 bytes (got %zu)\n", cmd.size());
+        return EXIT_FAILURE;
+    }
+    if (!kernel_ctl::write_cmd(target, argv[3])) {
+        PLOGE("kernel-cmd %s", argv[2]);
+        return EXIT_FAILURE;
     }
     return EXIT_SUCCESS;
 }

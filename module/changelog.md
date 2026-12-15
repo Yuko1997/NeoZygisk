@@ -1,3 +1,4 @@
+- WebUI-only changes can be applied with `:module:hotInstallWebUIRelease` without rebooting.
 - Removed in-place hot installation; installs and updates now require a full cold reboot.
 - The monitor now detaches from init once the boot-time zygotes are injected, and re-arms automatically when a watched zygote or `zygote_next` exits.
 - A failed `PTRACE_DETACH(init)` now keeps the traced state visible and schedules a retry instead of reporting a false detached state.

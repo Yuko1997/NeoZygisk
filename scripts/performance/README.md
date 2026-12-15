@@ -21,6 +21,7 @@
 - 10 s idle 的 monitor 和 daemon CPU 时间、PSS、RSS、FD 数。
 - 100 次读取 `/proc/self/maps`、`/proc/self/status`、`/proc/self/mountinfo` 的耗时。
 - `mnt_guard`、`lifecycle`、`path_hide` 等内核状态计数在应用批次前后的增量。
+- `-GuardStats` 会在启用 `mnt_guard` 的 LKM 变体（如 `lkm-default`、`lkm-no-kprobe`、`lkm-no-hidden`）的测量窗口内打开 `guard_stats`，额外采集 `guard_ns`、`guard_ns_total_us`、`guard_ns_max_us` 与 `scanned_mounts`、`candidate_mounts`（`skipped_no_candidates` 与 `guarded_namespaces` 始终无条件采集）。
 
 原始数据写入 `build/perf/<timestamp>/`，不会改动 `.gitignore`。
 
@@ -28,6 +29,12 @@
 
 ```powershell
 .\scripts\performance\Invoke-Benchmark.ps1 -Device <serial>
+```
+
+同时采集 `mnt_guard` 的单次耗时和快速路径命中：
+
+```powershell
+.\scripts\performance\Invoke-Benchmark.ps1 -Device <serial> -GuardStats
 ```
 
 只采集当前已经安装的构建：

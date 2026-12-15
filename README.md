@@ -20,7 +20,8 @@ KernelSU and can replace Magisk's built-in Zygisk on supported devices.
 - Dedicated Android 17 `zygote_next` handling for native isolated services.
 - SELinux rules scoped to the operations required by each cleanup path.
 - A KernelSU/APatch WebUI for injector, daemon, module, and device status.
-- Every install or update requires a full cold reboot so the monitor, daemon and injector change together.
+- Executable installs and updates require a full cold reboot so the monitor, daemon and injector change together.
+- WebUI-only asset changes can be hot-installed without a reboot.
 
 ## How It Works
 
@@ -77,6 +78,13 @@ Install the new ZIP from the root manager, then perform a full reboot. NeoZygisk
 live monitor or switch module binaries in place. Until the reboot, the running version keeps doing whatever it was
 doing when the ZIP was installed.
 
+WebUI-only changes do not touch the monitor, daemon, injector, or kernel module. Apply them to the installed module
+without rebooting:
+
+```powershell
+.\gradlew.bat :module:hotInstallWebUIRelease
+```
+
 ## WebUI
 
 KernelSU and APatch can open the module WebUI directly from the module page. It shows the
@@ -126,6 +134,12 @@ The project uses the Gradle wrapper and the Android SDK/NDK versions declared in
 ```powershell
 .\gradlew.bat :module:zipRelease
 .\gradlew.bat :module:zipDebug
+```
+
+After the module is installed, WebUI-only changes can be refreshed without a reboot:
+
+```powershell
+.\gradlew.bat :module:hotInstallWebUIRelease
 ```
 
 The module ZIPs are written to `module/build/outputs/release/`. Release builds disable ptrace file logging and

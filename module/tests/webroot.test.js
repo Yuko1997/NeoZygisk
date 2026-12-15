@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const WEBROOT = path.resolve(__dirname, "..", "src", "webroot");
 
-function loadScript(name) {
+function loadScript(name, language = "en") {
   const timers = new Map();
   let nextTimer = 1;
   const elements = new Map();
@@ -47,7 +47,7 @@ function loadScript(name) {
       },
       setItem() {},
     },
-    navigator: { language: "en" },
+    navigator: { language },
     setTimeout(callback, delay) {
       const id = nextTimer++;
       timers.set(id, { callback, delay });
@@ -161,6 +161,65 @@ test("a completed zygote restart does not turn the status red", () => {
   assert.equal(context.overallTone(status), "ok");
 });
 
+test("zygote_next cleanup uses its own past-tense status label", () => {
+  const { context } = loadScript("script.js");
+  assert.equal(context.displayStatusKey("v-zygote-next", "cleaned", "clean"), "cleaned");
+  assert.equal(context.t("cleaned"), "Cleaned");
+});
+
+test("kernel detail labels follow the selected language", () => {
+  const { context } = loadScript("script.js", "zh-CN");
+  assert.equal(context.t("zygote_next"), "Zygote Next");
+  assert.equal(context.t("cleaned"), "已清理");
+  assert.equal(context.kernelMetric("kernel_fork", 3), "派生=3");
+  assert.equal(context.kernelState("loaded"), "已加载");
+});
+
+test("kernel detail rendering is localized", () => {
+  const { context } = loadScript("script.js", "zh-CN");
+  context.renderKernelModules({
+    lifecycle: {
+      state: "loaded",
+      enabled: "1",
+      fork_events: "297",
+      exec_events: "7",
+      exit_events: "1",
+      tracked: "6",
+      dropped: "0",
+    },
+    path_hide: null,
+    mnt_guard: {
+      state: "loaded",
+      enabled: "1",
+      takeover: "1",
+      patch_mode: "b",
+      patched: "1",
+      normalize: "1",
+      calls: "141",
+      namespaces: "141",
+      mounts_privatized: "0",
+      mounts_removed: "36",
+      normalize_failures: "0",
+      unmount_failures: "0",
+      residual_mounts: "0",
+      lock_namespace_sem_self_held: "0",
+      lock_namespace_sem_other_held: "12",
+      lock_mount_hash_held: "0",
+    },
+    loaded: new Set(["neozygisk_kernel"]),
+  });
+  const detail = context.document.getElementById("v-k-detail").textContent;
+  assert.match(detail, /派生=297 执行=7 退出=1 跟踪=6 丢弃=0/);
+  assert.match(detail, /挂载隔离: 状态=已加载 接管=1 模式=b/);
+  assert.doesNotMatch(detail, /fork=|state=loaded/);
+});
+
+test("zygote_next displays Cleaned in English", () => {
+  const { context } = loadScript("script.js", "en");
+  context.renderStatus("v-zygote-next", "cleaned");
+  assert.equal(context.document.getElementById("v-zygote-next").textContent, "Cleaned");
+});
+
 test("status command uses the configured work directory and module id", () => {
   const { context } = loadScript("script.js");
   const command = context.unifiedStatusCommand();
@@ -196,6 +255,12 @@ test("kernel module status is parsed", () => {
       "mounts_privatized=120",
       "normalize_failures=0",
       "residual_mounts=0",
+      "vma_hide:",
+      "enabled=1",
+      "hidden=7",
+      "fd_hide:",
+      "enabled=1",
+      "hidden=3",
       "loaded:",
       "neozygisk_kernel",
       "neozygisk_lifecycle",
@@ -208,8 +273,13 @@ test("kernel module status is parsed", () => {
   assert.equal(parsed.path_hide.state, "resolved");
   assert.equal(parsed.path_hide.hidden, "2");
   assert.equal(parsed.mnt_guard.state, "loaded");
+  assert.equal(parsed.mnt_guard.enabled, "1");
   assert.equal(parsed.mnt_guard.patched, "1");
   assert.equal(parsed.mnt_guard.mounts_privatized, "120");
+  assert.equal(parsed.vma_hide.enabled, "1");
+  assert.equal(parsed.vma_hide.hidden, "7");
+  assert.equal(parsed.fd_hide.enabled, "1");
+  assert.equal(parsed.fd_hide.hidden, "3");
   assert.equal(parsed.loaded.has("neozygisk_kernel"), true);
   assert.equal(parsed.loaded.has("neozygisk_lifecycle"), true);
   assert.equal(parsed.loaded.has("neozygisk_path_hide"), true);

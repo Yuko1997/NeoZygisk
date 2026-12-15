@@ -57,4 +57,17 @@ bool read_status(uint32_t target, std::string &out) {
     return true;
 }
 
+bool write_cmd(uint32_t target, const std::string &cmd) {
+    if (cmd.empty() || cmd.size() >= 320) {
+        errno = EINVAL;
+        return false;
+    }
+    nz_ctl_req req{};
+    req.cmd = NZ_CTL_CMD_WRITE_CMD;
+    req.target = target;
+    req.buf_ptr = reinterpret_cast<uint64_t>(cmd.c_str());
+    req.buf_len = static_cast<uint32_t>(cmd.size());
+    return invoke(req);
+}
+
 }  // namespace kernel_ctl

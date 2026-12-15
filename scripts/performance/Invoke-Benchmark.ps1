@@ -37,6 +37,7 @@ param(
     [int]$MaxThermalStatus = 1,
     [string]$OutputRoot = (Join-Path $PSScriptRoot "../../build/perf"),
     [string]$ReportPath = (Join-Path $PSScriptRoot "../../docs/performance-baseline.md"),
+    [switch]$GuardStats,
     [int]$Arm64Api = 26
 )
 
@@ -915,7 +916,9 @@ function Get-KernelCounterDeltas {
         "setuid_initns_skips", "setuid_tw_failures", "clean_pid_calls", "skipped_no_storage",
         "pending_namespaces", "pending_overflow", "deferred_normalized", "deferred_timeouts",
         "deferred_dropped", "lock_checks", "lock_namespace_sem_held",
-        "lock_namespace_sem_self_held", "lock_namespace_sem_other_held", "lock_mount_hash_held"
+        "lock_namespace_sem_self_held", "lock_namespace_sem_other_held", "lock_mount_hash_held",
+        "guarded_namespaces", "scanned_mounts", "candidate_mounts", "skipped_no_candidates",
+        "guard_ns", "guard_ns_total_us", "guard_ns_max_us"
     )
     $result = [ordered]@{}
     foreach ($key in $keys) {
@@ -924,7 +927,11 @@ function Get-KernelCounterDeltas {
         $result[$key] = [ordered]@{
             Before = $beforeValue
             After = $afterValue
-            Delta = Get-NumericDelta -Before $beforeValue -After $afterValue
+            Delta = if ($key -eq "guard_ns_max_us") {
+                if ($null -ne $afterValue) { [double]$afterValue } else { $null }
+            } else {
+                Get-NumericDelta -Before $beforeValue -After $afterValue
+            }
         }
     }
     return [pscustomobject]$result
@@ -941,7 +948,11 @@ function Get-LifecycleDeltas {
         $result[$key] = [ordered]@{
             Before = $beforeValue
             After = $afterValue
-            Delta = Get-NumericDelta -Before $beforeValue -After $afterValue
+            Delta = if ($key -eq "guard_ns_max_us") {
+                if ($null -ne $afterValue) { [double]$afterValue } else { $null }
+            } else {
+                Get-NumericDelta -Before $beforeValue -After $afterValue
+            }
         }
     }
     return [pscustomobject]$result
@@ -1202,65 +1213,91 @@ try {
         $thermal = Wait-ForThermal
         $screen = Get-ScreenState
         Write-Output "[$variantName] thermal=$($thermal.Status) max_cpu=$($thermal.MaxCpuTemperature) screen=$($screen.Awake)/$($screen.Unlocked)"
-
-        $kernelBefore = Get-KernelSnapshot
-        Save-TextFile -Path (Join-Path $variantDir "kernel-before-apps.txt") -Lines $kernelBefore.Text
-        $batteryBefore = Get-BatteryState
-
-        Write-Output "[$variantName] idle measurement for $IdleSeconds s"
-        $idle = Measure-Idle -Seconds $IdleSeconds -ClockTicks $environment.ClockTicks `
-            -Apps $appCatalog.Apps -OutputPath (Join-Path $variantDir "idle.json")
-        if ($variantWatch.Elapsed.TotalSeconds -gt $MaxVariantSeconds) {
-            throw "variant $variantName exceeded ${MaxVariantSeconds}s after idle"
+        $guardStatsEnabled = $false
+        if ($GuardStats -and $spec.ExpectMntGuard) {
+            $guardCmd = $tracerShell + '"$tracer" kernel-cmd mnt_guard "guard_stats reset" && "$tracer" kernel-cmd mnt_guard "guard_stats on"'
+            $guardEnableRes = Invoke-AdbSuResult -Command $guardCmd
+            if ($guardEnableRes.ExitCode -ne 0) {
+                Write-Warning "[$variantName] failed to enable guard_stats (exit $($guardEnableRes.ExitCode))"
+            } else {
+                $verifySnap = Get-KernelSnapshot
+                $guardFlag = Get-SectionValue -Sections $verifySnap.Sections -Section "mnt_guard" -Key "guard_stats" -Default $null
+                if ($guardFlag -eq "1") {
+                    $guardStatsEnabled = $true
+                    Write-Output "[$variantName] guard_stats enabled for this measurement window"
+                } else {
+                    Write-Warning "[$variantName] guard_stats did not report active (guard_stats=$guardFlag)"
+                }
+            }
         }
 
-        $kernelAfterIdle = Get-KernelSnapshot
-        Save-TextFile -Path (Join-Path $variantDir "kernel-after-idle.txt") -Lines $kernelAfterIdle.Text
-        $idleDeltas = [pscustomobject]@{
-            MntGuard = Get-KernelCounterDeltas -Before $kernelBefore -After $kernelAfterIdle
-            Lifecycle = Get-LifecycleDeltas -Before $kernelBefore -After $kernelAfterIdle
+        try {
+            $kernelBefore = Get-KernelSnapshot
+            Save-TextFile -Path (Join-Path $variantDir "kernel-before-apps.txt") -Lines $kernelBefore.Text
+            $batteryBefore = Get-BatteryState
+
+            Write-Output "[$variantName] idle measurement for $IdleSeconds s"
+            $idle = Measure-Idle -Seconds $IdleSeconds -ClockTicks $environment.ClockTicks `
+                -Apps $appCatalog.Apps -OutputPath (Join-Path $variantDir "idle.json")
+            if ($variantWatch.Elapsed.TotalSeconds -gt $MaxVariantSeconds) {
+                throw "variant $variantName exceeded ${MaxVariantSeconds}s after idle"
+            }
+
+            $kernelAfterIdle = Get-KernelSnapshot
+            Save-TextFile -Path (Join-Path $variantDir "kernel-after-idle.txt") -Lines $kernelAfterIdle.Text
+            $idleDeltas = [pscustomobject]@{
+                MntGuard = Get-KernelCounterDeltas -Before $kernelBefore -After $kernelAfterIdle
+                Lifecycle = Get-LifecycleDeltas -Before $kernelBefore -After $kernelAfterIdle
+            }
+            Write-JsonFile -Path (Join-Path $variantDir "kernel-idle-deltas.json") -Value $idleDeltas
+
+            Stop-BenchmarkApps -Apps $appCatalog.Apps
+            $procBusyBefore = Get-CpuBusySample -Milliseconds 500
+            $procUid = Get-ProcReadUid -Apps $appCatalog.Apps
+            Write-Output "[$variantName] /proc read microbenchmark uid=$procUid"
+            $procResult = Invoke-ProcReadBench -ToolPath $procTool -Iterations $ProcReadIterations `
+                -Uid $procUid -OutputPath (Join-Path $variantDir "proc-read.csv")
+            $procBusyAfter = Get-CpuBusySample -Milliseconds 500
+            if ($variantWatch.Elapsed.TotalSeconds -gt $MaxVariantSeconds) {
+                throw "variant $variantName exceeded ${MaxVariantSeconds}s after /proc reads"
+            }
+            Write-JsonFile -Path (Join-Path $variantDir "proc-read-meta.json") -Value ([pscustomobject]@{
+                ExitCode = $procResult.ExitCode
+                Uid = $procResult.Uid
+                UidFallback = $procResult.UidFallback
+                Iterations = $ProcReadIterations
+                SystemBusyBefore = $procBusyBefore
+                SystemBusyAfter = $procBusyAfter
+            })
+
+            Write-Output "[$variantName] app cold starts: $($appCatalog.Apps.Count) apps x $AppIterations iterations, quiet gate <= $LaunchCpuPercent%"
+            $variantOrdinal = [array]::IndexOf([string[]]$Variant, $variantName)
+            $appRows = Measure-AppLaunches -VariantName $variantName -Apps $appCatalog.Apps `
+                -Iterations $AppIterations -Warmups $WarmupLaunches -InterLaunchSeconds $InterLaunchSeconds `
+                -CpuPercent $LaunchCpuPercent -CpuSampleMs $LaunchCpuSampleMs -CpuRetries $LaunchCpuRetries `
+                -StopAllBeforeLaunch:$StopAllBeforeLaunch `
+                -VariantSeed (40000 + $variantOrdinal * 1000) `
+                -OutputPath (Join-Path $variantDir "apps.csv")
+
+            $kernelAfter = Get-KernelSnapshot
+            Save-TextFile -Path (Join-Path $variantDir "kernel-after-apps.txt") -Lines $kernelAfter.Text
+            $appDeltas = [pscustomobject]@{
+                MntGuard = Get-KernelCounterDeltas -Before $kernelAfterIdle -After $kernelAfter
+                Lifecycle = Get-LifecycleDeltas -Before $kernelAfterIdle -After $kernelAfter
+            }
+            Write-JsonFile -Path (Join-Path $variantDir "kernel-app-deltas.json") -Value $appDeltas
+            Stop-BenchmarkApps -Apps $appCatalog.Apps
+
+            $finalStatus = Get-StatusSnapshot
+            Save-TextFile -Path (Join-Path $variantDir "status-final.txt") -Lines $finalStatus.Raw
+        } finally {
+            if ($guardStatsEnabled) {
+                $guardOffRes = Invoke-AdbSuResult -Command ($tracerShell + '"$tracer" kernel-cmd mnt_guard "guard_stats off"')
+                if ($guardOffRes.ExitCode -ne 0) {
+                    Write-Warning "[$variantName] failed to disable guard_stats (exit $($guardOffRes.ExitCode))"
+                }
+            }
         }
-        Write-JsonFile -Path (Join-Path $variantDir "kernel-idle-deltas.json") -Value $idleDeltas
-
-        Stop-BenchmarkApps -Apps $appCatalog.Apps
-        $procBusyBefore = Get-CpuBusySample -Milliseconds 500
-        $procUid = Get-ProcReadUid -Apps $appCatalog.Apps
-        Write-Output "[$variantName] /proc read microbenchmark uid=$procUid"
-        $procResult = Invoke-ProcReadBench -ToolPath $procTool -Iterations $ProcReadIterations `
-            -Uid $procUid -OutputPath (Join-Path $variantDir "proc-read.csv")
-        $procBusyAfter = Get-CpuBusySample -Milliseconds 500
-        if ($variantWatch.Elapsed.TotalSeconds -gt $MaxVariantSeconds) {
-            throw "variant $variantName exceeded ${MaxVariantSeconds}s after /proc reads"
-        }
-        Write-JsonFile -Path (Join-Path $variantDir "proc-read-meta.json") -Value ([pscustomobject]@{
-            ExitCode = $procResult.ExitCode
-            Uid = $procResult.Uid
-            UidFallback = $procResult.UidFallback
-            Iterations = $ProcReadIterations
-            SystemBusyBefore = $procBusyBefore
-            SystemBusyAfter = $procBusyAfter
-        })
-
-        Write-Output "[$variantName] app cold starts: $($appCatalog.Apps.Count) apps x $AppIterations iterations, quiet gate <= $LaunchCpuPercent%"
-        $variantOrdinal = [array]::IndexOf([string[]]$Variant, $variantName)
-        $appRows = Measure-AppLaunches -VariantName $variantName -Apps $appCatalog.Apps `
-            -Iterations $AppIterations -Warmups $WarmupLaunches -InterLaunchSeconds $InterLaunchSeconds `
-            -CpuPercent $LaunchCpuPercent -CpuSampleMs $LaunchCpuSampleMs -CpuRetries $LaunchCpuRetries `
-            -StopAllBeforeLaunch:$StopAllBeforeLaunch `
-            -VariantSeed (40000 + $variantOrdinal * 1000) `
-            -OutputPath (Join-Path $variantDir "apps.csv")
-
-        $kernelAfter = Get-KernelSnapshot
-        Save-TextFile -Path (Join-Path $variantDir "kernel-after-apps.txt") -Lines $kernelAfter.Text
-        $appDeltas = [pscustomobject]@{
-            MntGuard = Get-KernelCounterDeltas -Before $kernelAfterIdle -After $kernelAfter
-            Lifecycle = Get-LifecycleDeltas -Before $kernelAfterIdle -After $kernelAfter
-        }
-        Write-JsonFile -Path (Join-Path $variantDir "kernel-app-deltas.json") -Value $appDeltas
-        Stop-BenchmarkApps -Apps $appCatalog.Apps
-
-        $finalStatus = Get-StatusSnapshot
-        Save-TextFile -Path (Join-Path $variantDir "status-final.txt") -Lines $finalStatus.Raw
         $variantSeconds = $variantWatch.Elapsed.TotalSeconds
         if ($variantSeconds -gt $MaxVariantSeconds) {
             throw "variant $variantName measured ${variantSeconds}s, over the ${MaxVariantSeconds}s budget"
@@ -1347,6 +1384,7 @@ try {
             LaunchCpuRetries = $LaunchCpuRetries
             MaxVariantSeconds = $MaxVariantSeconds
             MinApps = $MinApps
+            GuardStats = [bool]$GuardStats
         }
         Apps = $appCatalog
         Variants = $variantResults

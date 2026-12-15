@@ -4,9 +4,11 @@
 #include <signal.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -228,6 +230,39 @@ int restart_preexisting_native_zygote() {
     return restarted;
 }
 
+std::string_view strip_status_prefix(std::string_view raw_desc) {
+    // Strip the live status prefix written by earlier versions and the emoji written
+    // by this version so repeated restarts or rewrites do not stack prefixes.
+    if (raw_desc.starts_with("[ ")) {
+        size_t close = raw_desc.find(" ] ");
+        if (close != std::string_view::npos &&
+            raw_desc.substr(2, close - 2).find("monitor:") != std::string_view::npos) {
+            raw_desc = raw_desc.substr(close + 3);
+        }
+    }
+    for (std::string_view prefix : {"😋 ", "⚠️ ", "❌ ", "❓ "}) {
+        if (raw_desc.starts_with(prefix)) {
+            raw_desc.remove_prefix(prefix.size());
+            break;
+        }
+    }
+    return raw_desc;
+}
+
+bool fsync_parent_dir(const std::string &file_path) {
+    const size_t slash = file_path.find_last_of('/');
+    const std::string dir_path = (slash == std::string::npos) ? "." : file_path.substr(0, slash);
+    const int dir_fd = open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        PLOGE("open dir %s", dir_path.c_str());
+        return false;
+    }
+    const bool ok = fsync(dir_fd) == 0;
+    if (!ok) PLOGE("fsync dir %s", dir_path.c_str());
+    close(dir_fd);
+    return ok;
+}
+
 }  // namespace
 
 // --- AppMonitor Method Implementations ---
@@ -390,6 +425,134 @@ void AppMonitor::update_status() {
         PLOGE("rename status");
         unlink(status_temp_path.c_str());
     }
+
+    // Keep /data/adb/modules/<id>/module.prop description in sync with one overall
+    // status emoji for the module card. Re-read the live file on change so an
+    // online module update is never clobbered by a stale boot-time snapshot.
+    if (!module_prop_path_.empty()) {
+        const char *target_emoji = module_status_emoji(daemon_status);
+        struct stat orig_st{};
+        if (lstat(module_prop_path_.c_str(), &orig_st) == -1) {
+            PLOGE("lstat %s", module_prop_path_.c_str());
+        } else if (!S_ISREG(orig_st.st_mode)) {
+            LOGE("refusing to update non-regular module.prop: %s", module_prop_path_.c_str());
+        } else if (last_mod_prop_emoji_ != target_emoji ||
+                   last_mod_prop_ino_ != orig_st.st_ino ||
+                   last_mod_prop_mtime_sec_ != orig_st.st_mtim.tv_sec ||
+                   last_mod_prop_mtime_nsec_ != orig_st.st_mtim.tv_nsec ||
+                   last_mod_prop_size_ != orig_st.st_size) {
+            auto orig_file = xopen_file(module_prop_path_.c_str(), "r");
+            if (!orig_file) {
+                PLOGE("open %s", module_prop_path_.c_str());
+            } else {
+                const int orig_fd = fileno(orig_file.get());
+                struct stat fd_st{};
+                char secontext[256];
+                ssize_t secontext_len = -1;
+                bool meta_ok = orig_fd >= 0 && fstat(orig_fd, &fd_st) == 0;
+                if (!meta_ok) {
+                    PLOGE("fstat %s", module_prop_path_.c_str());
+                } else {
+                    secontext_len = fgetxattr(orig_fd, "security.selinux", secontext, sizeof(secontext));
+                    if (secontext_len == -1 && errno != ENODATA && errno != ENOTSUP) {
+                        PLOGE("fgetxattr security.selinux %s", module_prop_path_.c_str());
+                        meta_ok = false;
+                    }
+                }
+
+                std::string fresh_head;
+                std::string fresh_desc;
+                std::string current_raw;
+                if (meta_ok) {
+                    file_readline(false, orig_file.get(), [&](std::string_view line) -> bool {
+                        current_raw.append(line);
+                        if (current_raw.empty() || current_raw.back() != '\n') {
+                            current_raw.push_back('\n');
+                        }
+                        if (line.starts_with("description=")) {
+                            fresh_desc.append(strip_status_prefix(line.substr(sizeof("description"))));
+                        } else {
+                            fresh_head.append(line);
+                            if (fresh_head.empty() || fresh_head.back() != '\n') {
+                                fresh_head.push_back('\n');
+                            }
+                        }
+                        return true;
+                    });
+                }
+                orig_file.reset();
+
+                if (meta_ok && !fresh_head.empty()) {
+                    std::string mod_prop_content = std::move(fresh_head);
+                    mod_prop_content += "description=";
+                    mod_prop_content += target_emoji;
+                    mod_prop_content += " ";
+                    mod_prop_content += fresh_desc;
+                    if (mod_prop_content.back() != '\n') mod_prop_content.push_back('\n');
+
+                    if (mod_prop_content == current_raw) {
+                        last_mod_prop_emoji_ = target_emoji;
+                        last_mod_prop_ino_ = fd_st.st_ino;
+                        last_mod_prop_mtime_sec_ = fd_st.st_mtim.tv_sec;
+                        last_mod_prop_mtime_nsec_ = fd_st.st_mtim.tv_nsec;
+                        last_mod_prop_size_ = fd_st.st_size;
+                    } else {
+                        const std::string mod_temp_path = module_prop_path_ + ".tmp";
+                        auto mod_file = xopen_file(mod_temp_path.c_str(), "w");
+                        if (!mod_file) {
+                            PLOGE("open %s", mod_temp_path.c_str());
+                        } else {
+                            const int fd = fileno(mod_file.get());
+                            bool ok =
+                                fd >= 0 &&
+                                fwrite(mod_prop_content.c_str(), 1, mod_prop_content.size(),
+                                       mod_file.get()) == mod_prop_content.size() &&
+                                fflush(mod_file.get()) == 0;
+                            if (!ok) {
+                                PLOGE("write %s", mod_temp_path.c_str());
+                            }
+                            if (ok && fchown(fd, fd_st.st_uid, fd_st.st_gid) == -1) {
+                                PLOGE("fchown %s", mod_temp_path.c_str());
+                                ok = false;
+                            }
+                            if (ok && fchmod(fd, fd_st.st_mode & 07777) == -1) {
+                                PLOGE("fchmod %s", mod_temp_path.c_str());
+                                ok = false;
+                            }
+                            if (ok && secontext_len > 0 &&
+                                fsetxattr(fd, "security.selinux", secontext,
+                                          static_cast<size_t>(secontext_len), 0) == -1) {
+                                PLOGE("fsetxattr security.selinux %s", mod_temp_path.c_str());
+                                ok = false;
+                            }
+                            if (ok && fsync(fd) == -1) {
+                                PLOGE("fsync %s", mod_temp_path.c_str());
+                                ok = false;
+                            }
+                            mod_file.reset();
+                            if (!ok) {
+                                unlink(mod_temp_path.c_str());
+                            } else if (std::rename(mod_temp_path.c_str(),
+                                                   module_prop_path_.c_str()) == -1) {
+                                PLOGE("rename module.prop");
+                                unlink(mod_temp_path.c_str());
+                            } else {
+                                fsync_parent_dir(module_prop_path_);
+                                struct stat new_st{};
+                                if (lstat(module_prop_path_.c_str(), &new_st) == 0) {
+                                    last_mod_prop_emoji_ = target_emoji;
+                                    last_mod_prop_ino_ = new_st.st_ino;
+                                    last_mod_prop_mtime_sec_ = new_st.st_mtim.tv_sec;
+                                    last_mod_prop_mtime_nsec_ = new_st.st_mtim.tv_nsec;
+                                    last_mod_prop_size_ = new_st.st_size;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 void AppMonitor::write_native_status_section(std::string &status_text) {
@@ -403,6 +566,18 @@ void AppMonitor::write_native_status_section(std::string &status_text) {
     }
 }
 
+const char *AppMonitor::module_status_emoji(const Status &daemon_status) const {
+    if (tracing_state_ != TRACING) return "❌";
+    if (!daemon_status.supported) return "❓";
+    if (daemon_status.zygote == ZygoteState::NotInjected) return "❌";
+    if (daemon_status.zygote == ZygoteState::NeedsRestart || !daemon_status.daemon_running ||
+        steady_attach_retry_ ||
+        (!native_zygote_status_.empty() && native_zygote_status_ != "clean")) {
+        return "⚠️";
+    }
+    return "😋";
+}
+
 bool AppMonitor::prepare_environment() {
     prop_path_ = zygiskd::GetTmpPath() + "/module.prop";
     status_path_ = zygiskd::GetTmpPath() + "/status";
@@ -411,6 +586,14 @@ bool AppMonitor::prepare_environment() {
     // From the module directory, never the working directory: the late-load entry point is
     // a root shell, whose working directory is wherever the user happened to be.
     auto module_prop = get_module_dir() + "/module.prop";
+    module_prop_path_ = module_prop;
+    last_mod_prop_emoji_.clear();
+    last_mod_prop_ino_ = 0;
+    last_mod_prop_mtime_sec_ = 0;
+    last_mod_prop_mtime_nsec_ = 0;
+    last_mod_prop_size_ = 0;
+    description_.clear();
+    metadata_section_.clear();
     auto orig_prop = xopen_file(module_prop.c_str(), "r");
     if (orig_prop == nullptr) {
         PLOGE("open %s", module_prop.c_str());
@@ -419,11 +602,11 @@ bool AppMonitor::prepare_environment() {
     // Two things worth showing: the metadata, as one block whatever order the file lists
     // it in, and the description, which closes the readout.
     file_readline(false, orig_prop.get(), [&](std::string_view line) -> bool {
-        // A release feed URL is of no use in a status readout.
-        if (line.starts_with("updateJson=")) return true;
         if (line.starts_with("description=")) {
-            description_ += line.substr(sizeof("description"));
+            description_ += strip_status_prefix(line.substr(sizeof("description")));
         } else {
+            // A release feed URL is of no use in a status readout.
+            if (line.starts_with("updateJson=")) return true;
             metadata_section_ += "\t";
             metadata_section_ += line;
         }

@@ -32,7 +32,7 @@ const I18N = {
     monitor: "Zygote monitor",
     zygote: "Zygote",
     daemon: "Daemon",
-    zygote_next: "Zygote next",
+    zygote_next: "Zygote Next",
     restart: "Last restart",
     root: "Root",
     rom: "System",
@@ -47,6 +47,8 @@ const I18N = {
     exited: "Exited",
     crashed: "Crashed",
     clean: "Clean",
+    cleaned: "Cleaned",
+    succeeded: "Succeeded",
     unclean: "Needs attention",
     unknown: "Unknown",
     status_ok: "All systems working",
@@ -66,7 +68,28 @@ const I18N = {
     kernel_lifecycle: "Lifecycle events",
     kernel_path_hide: "Path hiding",
     kernel_mnt_guard: "Mount guard",
+    kernel_fork: "fork",
+    kernel_exec: "exec",
+    kernel_exit: "exit",
+    kernel_tracked: "tracked",
+    kernel_dropped: "dropped",
+    kernel_state: "state",
+    kernel_hidden: "hidden",
+    kernel_allowed: "allowed",
+    kernel_errors: "errors",
+    kernel_takeover: "takeover",
+    kernel_mode: "mode",
+    kernel_patched: "patched",
+    kernel_normalize: "normalize",
+    kernel_calls: "calls",
+    kernel_namespaces: "namespaces",
+    kernel_privatized: "privatized",
+    kernel_removed: "removed",
+    kernel_failures: "failures",
+    kernel_residual: "residual",
+    kernel_lock: "lock",
     loaded: "Loaded",
+    resolved: "Resolved",
     not_loaded: "Not loaded",
     disabled: "Disabled",
     waiting: "Waiting",
@@ -85,7 +108,7 @@ const I18N = {
     monitor: "Zygote 監控",
     zygote: "Zygote",
     daemon: "守護程序",
-    zygote_next: "Zygote next",
+    zygote_next: "Zygote Next",
     restart: "上次重啟",
     root: "Root 方案",
     rom: "系統",
@@ -100,6 +123,8 @@ const I18N = {
     exited: "已退出",
     crashed: "已崩潰",
     clean: "已清理",
+    cleaned: "已清理",
+    succeeded: "成功",
     unclean: "需要檢查",
     unknown: "未知",
     status_ok: "運作正常",
@@ -119,7 +144,28 @@ const I18N = {
     kernel_lifecycle: "生命週期事件",
     kernel_path_hide: "路徑隱藏",
     kernel_mnt_guard: "掛載隔離",
+    kernel_fork: "派生",
+    kernel_exec: "執行",
+    kernel_exit: "退出",
+    kernel_tracked: "追蹤",
+    kernel_dropped: "丟棄",
+    kernel_state: "狀態",
+    kernel_hidden: "隱藏",
+    kernel_allowed: "放行",
+    kernel_errors: "錯誤",
+    kernel_takeover: "接管",
+    kernel_mode: "模式",
+    kernel_patched: "補丁",
+    kernel_normalize: "正規化",
+    kernel_calls: "呼叫",
+    kernel_namespaces: "命名空間",
+    kernel_privatized: "私有化",
+    kernel_removed: "移除",
+    kernel_failures: "失敗",
+    kernel_residual: "殘留",
+    kernel_lock: "鎖",
     loaded: "已載入",
+    resolved: "已解析",
     not_loaded: "未載入",
     disabled: "已停用",
     waiting: "等待中",
@@ -138,7 +184,7 @@ const I18N = {
     monitor: "Zygote 监控",
     zygote: "Zygote",
     daemon: "守护进程",
-    zygote_next: "Zygote next",
+    zygote_next: "Zygote Next",
     restart: "上次重启",
     root: "Root 方案",
     rom: "系统",
@@ -153,6 +199,8 @@ const I18N = {
     exited: "已退出",
     crashed: "已崩溃",
     clean: "已清理",
+    cleaned: "已清理",
+    succeeded: "成功",
     unclean: "需要检查",
     unknown: "未知",
     status_ok: "运行正常",
@@ -172,7 +220,28 @@ const I18N = {
     kernel_lifecycle: "生命周期事件",
     kernel_path_hide: "路径隐藏",
     kernel_mnt_guard: "挂载隔离",
+    kernel_fork: "派生",
+    kernel_exec: "执行",
+    kernel_exit: "退出",
+    kernel_tracked: "跟踪",
+    kernel_dropped: "丢弃",
+    kernel_state: "状态",
+    kernel_hidden: "隐藏",
+    kernel_allowed: "放行",
+    kernel_errors: "错误",
+    kernel_takeover: "接管",
+    kernel_mode: "模式",
+    kernel_patched: "补丁",
+    kernel_normalize: "归一化",
+    kernel_calls: "调用",
+    kernel_namespaces: "命名空间",
+    kernel_privatized: "私有化",
+    kernel_removed: "移除",
+    kernel_failures: "失败",
+    kernel_residual: "残留",
+    kernel_lock: "锁",
     loaded: "已加载",
+    resolved: "已解析",
     not_loaded: "未加载",
     disabled: "已停用",
     waiting: "等待中",
@@ -277,7 +346,14 @@ function parseStatusProp(text) {
 }
 
 function parseKernelModuleStatus(text) {
-  const parsed = { lifecycle: null, path_hide: null, mnt_guard: null, loaded: new Set() };
+  const parsed = {
+    lifecycle: null,
+    path_hide: null,
+    mnt_guard: null,
+    vma_hide: null,
+    fd_hide: null,
+    loaded: new Set(),
+  };
   let current = null;
   String(text || "").split(/\r?\n/).forEach((raw) => {
     const line = raw.trim();
@@ -295,6 +371,16 @@ function parseKernelModuleStatus(text) {
     if (line === "mnt_guard:") {
       current = "mnt_guard";
       parsed.mnt_guard = {};
+      return;
+    }
+    if (line === "vma_hide:") {
+      current = "vma_hide";
+      parsed.vma_hide = {};
+      return;
+    }
+    if (line === "fd_hide:") {
+      current = "fd_hide";
+      parsed.fd_hide = {};
       return;
     }
     if (line === "loaded:") {
@@ -458,10 +544,17 @@ function normalizeStatus(raw) {
   return "unknown";
 }
 
+function displayStatusKey(id, status, normalized) {
+  if (normalized !== "clean") return normalized;
+  if (id === "v-zygote-next") return "cleaned";
+  if (String(status || "").toLowerCase().includes("succeeded")) return "succeeded";
+  return "clean";
+}
+
 function renderStatus(id, status) {
   const element = $(id);
   const normalized = normalizeStatus(status);
-  element.textContent = t(normalized);
+  element.textContent = t(displayStatusKey(id, status, normalized));
   element.className = "value";
   if (GOOD_STATUSES.has(normalized)) element.classList.add("value-good");
   else if (normalized === "unclean") element.classList.add("value-warn");
@@ -601,6 +694,20 @@ function setKernelModuleState(id, loaded, enabled, waiting, error = false, activ
   element.classList.add("value-good");
 }
 
+function kernelMetric(labelKey, value) {
+  return `${t(labelKey)}=${value}`;
+}
+
+function kernelState(value) {
+  const state = String(value || "").toLowerCase();
+  if (state === "loaded") return t("loaded");
+  if (state === "resolved") return t("resolved");
+  if (state === "waiting") return t("waiting");
+  if (state === "disabled") return t("disabled");
+  if (state === "error") return t("unclean");
+  return value || "-";
+}
+
 function renderKernelModules(kernel) {
   const lifecycle = kernel && kernel.lifecycle ? kernel.lifecycle : null;
   const pathHide = kernel && kernel.path_hide ? kernel.path_hide : null;
@@ -641,33 +748,54 @@ function renderKernelModules(kernel) {
   const detail = [];
   if (lifecycleLoaded && lifecycle) {
     detail.push(
-      `fork=${lifecycle.fork_events || "-"} exec=${lifecycle.exec_events || "-"} ` +
-      `exit=${lifecycle.exit_events || "-"} tracked=${lifecycle.tracked || "-"} ` +
-      `dropped=${lifecycle.dropped || "0"}`,
+      [
+        kernelMetric("kernel_fork", lifecycle.fork_events || "-"),
+        kernelMetric("kernel_exec", lifecycle.exec_events || "-"),
+        kernelMetric("kernel_exit", lifecycle.exit_events || "-"),
+        kernelMetric("kernel_tracked", lifecycle.tracked || "-"),
+        kernelMetric("kernel_dropped", lifecycle.dropped || "0"),
+      ].join(" "),
     );
   } else {
     detail.push(`${t("kernel_lifecycle")}: ${t("not_loaded")}`);
   }
   if (pathHideLoaded && pathHide) {
     detail.push(
-      `state=${pathHide.state || "-"} hidden=${pathHide.hidden || "0"} ` +
-      `allowed=${pathHide.allowed || "0"} errors=${pathHide.errors || "0"}`,
+      [
+        kernelMetric("kernel_state", kernelState(pathHide.state)),
+        kernelMetric("kernel_hidden", pathHide.hidden || "0"),
+        kernelMetric("kernel_allowed", pathHide.allowed || "0"),
+        kernelMetric("kernel_errors", pathHide.errors || "0"),
+      ].join(" "),
     );
   } else {
     detail.push(`${t("kernel_path_hide")}: ${t("not_loaded")}`);
   }
   if (mntGuardLoaded && mntGuard) {
     detail.push(
-      `mnt_guard: state=${mntGuard.state || "-"} takeover=${mntGuard.takeover || "0"} ` +
-      `mode=${mntGuard.patch_mode || "-"} patched=${mntGuard.patched || "-"} ` +
-      `normalize=${mntGuard.normalize || "-"} calls=${mntGuard.calls || "0"} ` +
-      `namespaces=${mntGuard.namespaces || "0"} privatized=${mntGuard.mounts_privatized || "0"} ` +
-      `removed=${mntGuard.mounts_removed || "0"} ` +
-      `failures=${mntGuard.normalize_failures || "0"}/${mntGuard.unmount_failures || "0"} ` +
-      `residual=${mntGuard.residual_mounts || "0"} ` +
-      `lock=${mntGuard.lock_namespace_sem_self_held || "0"}/` +
-      `${mntGuard.lock_namespace_sem_other_held || "0"}/` +
-      `${mntGuard.lock_mount_hash_held || "0"}`,
+      [
+        `${t("kernel_mnt_guard")}:`,
+        kernelMetric("kernel_state", kernelState(mntGuard.state)),
+        kernelMetric("kernel_takeover", mntGuard.takeover || "0"),
+        kernelMetric("kernel_mode", mntGuard.patch_mode || "-"),
+        kernelMetric("kernel_patched", mntGuard.patched || "-"),
+        kernelMetric("kernel_normalize", mntGuard.normalize || "-"),
+        kernelMetric("kernel_calls", mntGuard.calls || "0"),
+        kernelMetric("kernel_namespaces", mntGuard.namespaces || "0"),
+        kernelMetric("kernel_privatized", mntGuard.mounts_privatized || "0"),
+        kernelMetric("kernel_removed", mntGuard.mounts_removed || "0"),
+        kernelMetric(
+          "kernel_failures",
+          `${mntGuard.normalize_failures || "0"}/${mntGuard.unmount_failures || "0"}`,
+        ),
+        kernelMetric("kernel_residual", mntGuard.residual_mounts || "0"),
+        kernelMetric(
+          "kernel_lock",
+          `${mntGuard.lock_namespace_sem_self_held || "0"}/` +
+            `${mntGuard.lock_namespace_sem_other_held || "0"}/` +
+            `${mntGuard.lock_mount_hash_held || "0"}`,
+        ),
+      ].join(" "),
     );
   } else {
     detail.push(`${t("kernel_mnt_guard")}: ${t("not_loaded")}`);
@@ -769,6 +897,10 @@ async function refresh(showSuccessToast) {
     snapshot = buildSnapshot(sections);
     renderOverview();
     if (showSuccessToast) showToast("reloaded");
+  } catch (_) {
+    snapshot = null;
+    renderOverview();
+    showToast("load_failed", true);
   } finally {
     setLoading(false);
   }

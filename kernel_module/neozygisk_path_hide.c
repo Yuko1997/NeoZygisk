@@ -29,6 +29,8 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
@@ -98,8 +100,34 @@ static unsigned int nz_resolve_retries;
 static atomic_t nz_auto_refresh_queued = ATOMIC_INIT(0);
 
 static bool nz_path_hide_active;
+static bool nz_stat_probe_active;
 static bool nz_perm_probe_active;
+static bool nz_path_probe_stats;
+static DEFINE_MUTEX(nz_path_probe_lock);
+static atomic64_t nz_path_probe_calls = ATOMIC64_INIT(0);
+static atomic64_t nz_path_probe_matches = ATOMIC64_INIT(0);
+static atomic64_t nz_path_skipped_disabled = ATOMIC64_INIT(0);
+static atomic64_t nz_path_skipped_no_rule = ATOMIC64_INIT(0);
+static atomic64_t nz_path_probe_ns = ATOMIC64_INIT(0);
+static atomic64_t nz_path_probe_total_us = ATOMIC64_INIT(0);
+static atomic64_t nz_path_probe_max_us = ATOMIC64_INIT(0);
+static atomic_t nz_path_last_pid = ATOMIC_INIT(0);
 static atomic64_t nz_hidden = ATOMIC64_INIT(0);
+
+static void nz_path_note_elapsed(u64 start_ns) {
+    u64 elapsed_us;
+
+    if (!start_ns) return;
+    elapsed_us = div_u64(ktime_get_ns() - start_ns, NSEC_PER_USEC);
+    atomic64_inc(&nz_path_probe_ns);
+    atomic64_add(elapsed_us, &nz_path_probe_total_us);
+    for (;;) {
+        s64 old = atomic64_read(&nz_path_probe_max_us);
+        if ((s64) elapsed_us <= old ||
+            atomic64_cmpxchg(&nz_path_probe_max_us, old, (s64) elapsed_us) == old)
+            break;
+    }
+}
 static atomic64_t nz_perm_hidden = ATOMIC64_INIT(0);
 static atomic64_t nz_allowed = ATOMIC64_INIT(0);
 static atomic64_t nz_errors = ATOMIC64_INIT(0);
@@ -348,20 +376,42 @@ static int nz_stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     bool hidden_uid;
     uid_t uid;
 
+    bool stats = READ_ONCE(nz_path_probe_stats);
+    u64 start_ns = 0;
+
     instance->hide = false;
 
-    if (!READ_ONCE(nz_path_hide_enabled)) return 1;
+    if (!READ_ONCE(nz_path_hide_enabled)) {
+        if (stats) {
+            atomic64_inc(&nz_path_probe_calls);
+            atomic64_inc(&nz_path_skipped_disabled);
+        }
+        return 1;
+    }
     if (!path || !path->dentry) return 1;
+    if (stats) {
+        start_ns = ktime_get_ns();
+        atomic64_inc(&nz_path_probe_calls);
+    }
 
     dentry = path->dentry;
     inode = d_inode(dentry);
-    if (!inode) return 1;
+    if (!inode) {
+        nz_path_note_elapsed(start_ns);
+        return 1;
+    }
 
     uid = from_kuid_munged(&init_user_ns, current_fsuid());
     hidden_uid = nz_uid_hidden(uid);
 
     rcu_read_lock();
     target = nz_target_get();
+    if ((!target || !target->dentry) && atomic_read(&nz_extra_count) == 0) {
+        rcu_read_unlock();
+        if (stats) atomic64_inc(&nz_path_skipped_no_rule);
+        nz_path_note_elapsed(start_ns);
+        return 1;
+    }
     if (target && target->dentry) {
         matched = nz_inode_matches_path(target, inode, dentry);
         if (d_unhashed(target->dentry)) nz_maybe_schedule_auto_refresh(target);
@@ -377,13 +427,22 @@ static int nz_stat_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     }
     rcu_read_unlock();
 
-    if (!matched) return 1;
-
-    if (!hidden_uid) {
-        atomic64_inc(&nz_allowed);
+    if (!matched) {
+        nz_path_note_elapsed(start_ns);
         return 1;
     }
 
+    if (!hidden_uid) {
+        atomic64_inc(&nz_allowed);
+        nz_path_note_elapsed(start_ns);
+        return 1;
+    }
+
+    if (stats) {
+        atomic64_inc(&nz_path_probe_matches);
+        atomic_set(&nz_path_last_pid, current->tgid);
+    }
+    nz_path_note_elapsed(start_ns);
     instance->hide = true;
     return 0;
 }
@@ -416,16 +475,35 @@ static int nz_perm_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     bool hidden_uid;
     uid_t uid;
 
+    bool stats = READ_ONCE(nz_path_probe_stats);
+    u64 start_ns = 0;
+
     instance->hide = false;
 
-    if (!READ_ONCE(nz_path_hide_enabled)) return 1;
+    if (!READ_ONCE(nz_path_hide_enabled)) {
+        if (stats) {
+            atomic64_inc(&nz_path_probe_calls);
+            atomic64_inc(&nz_path_skipped_disabled);
+        }
+        return 1;
+    }
     if (!inode) return 1;
+    if (stats) {
+        start_ns = ktime_get_ns();
+        atomic64_inc(&nz_path_probe_calls);
+    }
 
     uid = from_kuid_munged(&init_user_ns, current_fsuid());
     hidden_uid = nz_uid_hidden(uid);
 
     rcu_read_lock();
     target = nz_target_get();
+    if ((!target || !target->dentry) && atomic_read(&nz_extra_count) == 0) {
+        rcu_read_unlock();
+        if (stats) atomic64_inc(&nz_path_skipped_no_rule);
+        nz_path_note_elapsed(start_ns);
+        return 1;
+    }
     if (target && target->dentry) {
         matched = d_inode(target->dentry) == inode;
         if (d_unhashed(target->dentry)) nz_maybe_schedule_auto_refresh(target);
@@ -441,13 +519,22 @@ static int nz_perm_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
     }
     rcu_read_unlock();
 
-    if (!matched) return 1;
-
-    if (!hidden_uid) {
-        atomic64_inc(&nz_allowed);
+    if (!matched) {
+        nz_path_note_elapsed(start_ns);
         return 1;
     }
 
+    if (!hidden_uid) {
+        atomic64_inc(&nz_allowed);
+        nz_path_note_elapsed(start_ns);
+        return 1;
+    }
+
+    if (stats) {
+        atomic64_inc(&nz_path_probe_matches);
+        atomic_set(&nz_path_last_pid, current->tgid);
+    }
+    nz_path_note_elapsed(start_ns);
     instance->hide = true;
     return 0;
 }
@@ -503,12 +590,27 @@ int nz_path_hide_format_status(struct nz_strbuf *sb) {
     nz_sb_printf(sb, "enabled=%u\n", READ_ONCE(nz_path_hide_enabled) ? 1 : 0);
     nz_sb_printf(sb, "path=%s\n", nz_target_path);
     nz_sb_printf(sb, "resolved=%u\n", resolved ? 1 : 0);
+    nz_sb_printf(sb, "probe_active=%u\n", nz_stat_probe_active ? 1 : 0);
     nz_sb_printf(sb, "perm_active=%u\n", nz_perm_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "probe_stats=%u\n", READ_ONCE(nz_path_probe_stats) ? 1 : 0);
+    nz_sb_printf(sb, "probe_calls=%llu\n", atomic64_read(&nz_path_probe_calls));
+    nz_sb_printf(sb, "probe_matches=%llu\n", atomic64_read(&nz_path_probe_matches));
+    nz_sb_printf(sb, "skipped_disabled=%llu\n",
+                 atomic64_read(&nz_path_skipped_disabled));
+    nz_sb_printf(sb, "skipped_no_rule=%llu\n",
+                 atomic64_read(&nz_path_skipped_no_rule));
+    nz_sb_printf(sb, "probe_ns=%llu\n", atomic64_read(&nz_path_probe_ns));
+    nz_sb_printf(sb, "probe_total_us=%llu\n",
+                 atomic64_read(&nz_path_probe_total_us));
+    nz_sb_printf(sb, "probe_max_us=%llu\n",
+                 atomic64_read(&nz_path_probe_max_us));
+    nz_sb_printf(sb, "last_pid=%d\n", atomic_read(&nz_path_last_pid));
     nz_sb_printf(sb, "hidden=%llu\n", atomic64_read(&nz_hidden));
     nz_sb_printf(sb, "perm_hidden=%llu\n", atomic64_read(&nz_perm_hidden));
     nz_sb_printf(sb, "allowed=%llu\n", atomic64_read(&nz_allowed));
     nz_sb_printf(sb, "errors=%llu\n", atomic64_read(&nz_errors));
-    nz_sb_printf(sb, "nmissed=%d\n", nz_stat_probe.nmissed);
+    nz_sb_printf(sb, "nmissed=%d\n",
+                 nz_stat_probe_active ? nz_stat_probe.nmissed : 0);
     nz_sb_printf(sb, "perm_nmissed=%d\n",
                  nz_perm_probe_active ? nz_perm_probe.nmissed : 0);
     nz_sb_printf(sb, "refresh_failures=%llu\n",
@@ -520,15 +622,77 @@ int nz_path_hide_format_status(struct nz_strbuf *sb) {
     return 0;
 }
 
+static int nz_path_register_probes_locked(void) {
+    int ret;
+
+    if (!nz_stat_probe_active) {
+        nz_stat_probe.kp.addr = NULL;
+        nz_stat_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_stat_probe);
+        if (ret) {
+            nz_pr_err("neozygisk_path_hide: vfs_getattr kretprobe failed: %d\n",
+                      ret);
+            return ret;
+        }
+        nz_stat_probe_active = true;
+    }
+    if (!nz_perm_probe_active) {
+        nz_perm_probe.kp.addr = NULL;
+        nz_perm_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_perm_probe);
+        if (ret) {
+            nz_perm_probe_active = false;
+            nz_pr_warn("neozygisk_path_hide: inode_permission kretprobe unavailable: %d\n",
+                       ret);
+        } else {
+            nz_perm_probe_active = true;
+        }
+    }
+    return 0;
+}
+
+static void nz_path_unregister_probes_locked(void) {
+    if (nz_perm_probe_active) {
+        unregister_kretprobe(&nz_perm_probe);
+        nz_perm_probe_active = false;
+    }
+    if (nz_stat_probe_active) {
+        unregister_kretprobe(&nz_stat_probe);
+        nz_stat_probe_active = false;
+    }
+}
+
 int nz_path_hide_handle_cmd(char *cmd) {
     unsigned int uid_val;
 
     if (!READ_ONCE(nz_path_hide_active)) return -ENODEV;
 
     if (!strcmp(cmd, "on") || !strcmp(cmd, "enable=1")) {
-        WRITE_ONCE(nz_path_hide_enabled, true);
+        int ret;
+        mutex_lock(&nz_path_probe_lock);
+        ret = nz_path_register_probes_locked();
+        WRITE_ONCE(nz_path_hide_enabled, ret == 0);
+        mutex_unlock(&nz_path_probe_lock);
+        if (ret) return ret;
     } else if (!strcmp(cmd, "off") || !strcmp(cmd, "enable=0")) {
+        mutex_lock(&nz_path_probe_lock);
         WRITE_ONCE(nz_path_hide_enabled, false);
+        smp_mb();
+        nz_path_unregister_probes_locked();
+        mutex_unlock(&nz_path_probe_lock);
+    } else if (!strcmp(cmd, "probe_stats on") || !strcmp(cmd, "probe_stats=1")) {
+        WRITE_ONCE(nz_path_probe_stats, true);
+    } else if (!strcmp(cmd, "probe_stats off") || !strcmp(cmd, "probe_stats=0")) {
+        WRITE_ONCE(nz_path_probe_stats, false);
+    } else if (!strcmp(cmd, "probe_stats reset")) {
+        atomic64_set(&nz_path_probe_calls, 0);
+        atomic64_set(&nz_path_probe_matches, 0);
+        atomic64_set(&nz_path_skipped_disabled, 0);
+        atomic64_set(&nz_path_skipped_no_rule, 0);
+        atomic64_set(&nz_path_probe_ns, 0);
+        atomic64_set(&nz_path_probe_total_us, 0);
+        atomic64_set(&nz_path_probe_max_us, 0);
+        atomic_set(&nz_path_last_pid, 0);
     } else if (!strcmp(cmd, "refresh")) {
         int ret;
 
@@ -572,20 +736,11 @@ int nz_path_hide_init(void) {
     INIT_DELAYED_WORK(&nz_resolve_work, nz_resolve_work_fn);
     INIT_WORK(&nz_extra_free_work, nz_extra_free_work_fn);
 
-    ret = register_kretprobe(&nz_stat_probe);
-    if (ret) {
-        nz_pr_err("neozygisk_path_hide: vfs_getattr kretprobe failed: %d\n",
-                  ret);
-        return ret;
-    }
-
-    ret = register_kretprobe(&nz_perm_probe);
-    if (ret) {
-        nz_perm_probe_active = false;
-        nz_pr_warn("neozygisk_path_hide: inode_permission kretprobe unavailable: %d\n",
-                   ret);
-    } else {
-        nz_perm_probe_active = true;
+    if (READ_ONCE(nz_path_hide_enabled)) {
+        mutex_lock(&nz_path_probe_lock);
+        ret = nz_path_register_probes_locked();
+        mutex_unlock(&nz_path_probe_lock);
+        if (ret) return ret;
     }
 
     ret = nz_resolve_target();
@@ -611,11 +766,9 @@ void nz_path_hide_exit(void) {
     WRITE_ONCE(nz_path_hide_active, false);
     smp_mb();
 
-    if (nz_perm_probe_active) {
-        unregister_kretprobe(&nz_perm_probe);
-        nz_perm_probe_active = false;
-    }
-    unregister_kretprobe(&nz_stat_probe);
+    mutex_lock(&nz_path_probe_lock);
+    nz_path_unregister_probes_locked();
+    mutex_unlock(&nz_path_probe_lock);
 
     /* Cancel only after probes and proc writers are gone so it cannot re-arm. */
     cancel_delayed_work_sync(&nz_resolve_work);

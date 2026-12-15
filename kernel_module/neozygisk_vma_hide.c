@@ -21,10 +21,13 @@
 #include <linux/atomic.h>
 #include <linux/hashtable.h>
 #include <linux/kprobes.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pid.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
@@ -81,12 +84,42 @@ static DEFINE_SPINLOCK(nz_vma_free_lock);
 static struct work_struct nz_vma_free_work;
 static struct delayed_work nz_vma_gc_work;
 
+static bool nz_vma_probe_stats;
 static atomic_t nz_vma_rule_count = ATOMIC_INIT(0);
+static atomic64_t nz_vma_probe_calls = ATOMIC64_INIT(0);
+static atomic64_t nz_vma_probe_matches = ATOMIC64_INIT(0);
+static atomic64_t nz_vma_skipped_disabled = ATOMIC64_INIT(0);
+static atomic64_t nz_vma_skipped_no_rule = ATOMIC64_INIT(0);
+static atomic64_t nz_vma_probe_ns = ATOMIC64_INIT(0);
+static atomic64_t nz_vma_probe_total_us = ATOMIC64_INIT(0);
+static atomic64_t nz_vma_probe_max_us = ATOMIC64_INIT(0);
+static atomic64_t nz_smap_probe_calls = ATOMIC64_INIT(0);
+static atomic64_t nz_smap_probe_matches = ATOMIC64_INIT(0);
+static atomic64_t nz_smap_skipped_disabled = ATOMIC64_INIT(0);
+static atomic64_t nz_smap_skipped_no_rule = ATOMIC64_INIT(0);
+static atomic_t nz_vma_last_pid = ATOMIC_INIT(0);
+static atomic_t nz_smap_last_pid = ATOMIC_INIT(0);
 static atomic64_t nz_vma_spoofed = ATOMIC64_INIT(0);
 static atomic64_t nz_vma_hidden = ATOMIC64_INIT(0);
 static bool nz_vma_active;
 static bool nz_vma_probe_active;
 static bool nz_smap_probe_active;
+static DEFINE_MUTEX(nz_vma_probe_lock);
+
+static void nz_vma_note_elapsed(u64 start_ns) {
+    u64 elapsed_us;
+
+    if (!start_ns) return;
+    elapsed_us = div_u64(ktime_get_ns() - start_ns, NSEC_PER_USEC);
+    atomic64_inc(&nz_vma_probe_ns);
+    atomic64_add(elapsed_us, &nz_vma_probe_total_us);
+    for (;;) {
+        s64 old = atomic64_read(&nz_vma_probe_max_us);
+        if ((s64) elapsed_us <= old ||
+            atomic64_cmpxchg(&nz_vma_probe_max_us, old, (s64) elapsed_us) == old)
+            break;
+    }
+}
 
 static void nz_vma_free_work_fn(struct work_struct *work) {
     LIST_HEAD(local);
@@ -193,15 +226,43 @@ static int nz_vma_show_entry(struct kretprobe_instance *ri, struct pt_regs *regs
     struct seq_file *m = (struct seq_file *) regs->regs[0];
     struct vm_area_struct *vma = (struct vm_area_struct *) regs->regs[1];
     struct nz_vma_probe_inst *inst = (struct nz_vma_probe_inst *) ri->data;
+    bool stats = READ_ONCE(nz_vma_probe_stats);
+    u64 start_ns = 0;
 
     inst->matched = false;
 
-    if (!READ_ONCE(nz_vma_hide_enabled)) return 1;
-    if (atomic_read(&nz_vma_rule_count) == 0) return 1;
-    if (!m || !vma || !vma->vm_mm) return 1;
-
-    if (!nz_vma_match_rcu(vma, &inst->mode, inst->label, sizeof(inst->label)))
+    if (!READ_ONCE(nz_vma_hide_enabled)) {
+        if (stats) {
+            atomic64_inc(&nz_vma_probe_calls);
+            atomic64_inc(&nz_vma_skipped_disabled);
+        }
         return 1;
+    }
+    if (atomic_read(&nz_vma_rule_count) == 0) {
+        if (stats) {
+            atomic64_inc(&nz_vma_probe_calls);
+            atomic64_inc(&nz_vma_skipped_no_rule);
+        }
+        return 1;
+    }
+    if (stats) {
+        start_ns = ktime_get_ns();
+        atomic64_inc(&nz_vma_probe_calls);
+    }
+    if (!m || !vma || !vma->vm_mm) {
+        nz_vma_note_elapsed(start_ns);
+        return 1;
+    }
+
+    if (!nz_vma_match_rcu(vma, &inst->mode, inst->label, sizeof(inst->label))) {
+        nz_vma_note_elapsed(start_ns);
+        return 1;
+    }
+    if (stats) {
+        atomic64_inc(&nz_vma_probe_matches);
+        atomic_set(&nz_vma_last_pid, current->tgid);
+    }
+    nz_vma_note_elapsed(start_ns);
 
     /*
      * When show_smap probe is active, let nz_smap_show_return omit the entire
@@ -304,15 +365,43 @@ static int nz_smap_show_entry(struct kretprobe_instance *ri, struct pt_regs *reg
     struct vm_area_struct *vma = (struct vm_area_struct *) regs->regs[1];
     struct nz_vma_probe_inst *inst = (struct nz_vma_probe_inst *) ri->data;
     enum nz_vma_mode mode;
+    bool stats = READ_ONCE(nz_vma_probe_stats);
+    u64 start_ns = 0;
 
     inst->matched = false;
 
-    if (!READ_ONCE(nz_vma_hide_enabled)) return 1;
-    if (atomic_read(&nz_vma_rule_count) == 0) return 1;
-    if (!m || !vma || !vma->vm_mm) return 1;
+    if (!READ_ONCE(nz_vma_hide_enabled)) {
+        if (stats) {
+            atomic64_inc(&nz_smap_probe_calls);
+            atomic64_inc(&nz_smap_skipped_disabled);
+        }
+        return 1;
+    }
+    if (atomic_read(&nz_vma_rule_count) == 0) {
+        if (stats) {
+            atomic64_inc(&nz_smap_probe_calls);
+            atomic64_inc(&nz_smap_skipped_no_rule);
+        }
+        return 1;
+    }
+    if (stats) {
+        start_ns = ktime_get_ns();
+        atomic64_inc(&nz_smap_probe_calls);
+    }
+    if (!m || !vma || !vma->vm_mm) {
+        nz_vma_note_elapsed(start_ns);
+        return 1;
+    }
 
-    if (!nz_vma_match_rcu(vma, &mode, NULL, 0)) return 1;
-    if (mode != NZ_VMA_MODE_HIDE) return 1;
+    if (!nz_vma_match_rcu(vma, &mode, NULL, 0) || mode != NZ_VMA_MODE_HIDE) {
+        nz_vma_note_elapsed(start_ns);
+        return 1;
+    }
+    if (stats) {
+        atomic64_inc(&nz_smap_probe_matches);
+        atomic_set(&nz_smap_last_pid, current->tgid);
+    }
+    nz_vma_note_elapsed(start_ns);
 
     inst->matched = true;
     inst->m = m;
@@ -478,6 +567,26 @@ int nz_vma_hide_format_status(struct nz_strbuf *sb) {
     nz_sb_printf(sb, "probe_active=%u\n", nz_vma_probe_active ? 1 : 0);
     nz_sb_printf(sb, "smap_probe_active=%u\n", nz_smap_probe_active ? 1 : 0);
     nz_sb_printf(sb, "rules=%d\n", atomic_read(&nz_vma_rule_count));
+    nz_sb_printf(sb, "probe_calls=%llu\n", atomic64_read(&nz_vma_probe_calls));
+    nz_sb_printf(sb, "probe_matches=%llu\n", atomic64_read(&nz_vma_probe_matches));
+    nz_sb_printf(sb, "skipped_disabled=%llu\n",
+                 atomic64_read(&nz_vma_skipped_disabled));
+    nz_sb_printf(sb, "skipped_no_rule=%llu\n",
+                 atomic64_read(&nz_vma_skipped_no_rule));
+    nz_sb_printf(sb, "last_pid=%d\n", atomic_read(&nz_vma_last_pid));
+    nz_sb_printf(sb, "smap_calls=%llu\n", atomic64_read(&nz_smap_probe_calls));
+    nz_sb_printf(sb, "smap_matches=%llu\n", atomic64_read(&nz_smap_probe_matches));
+    nz_sb_printf(sb, "smap_skipped_disabled=%llu\n",
+                 atomic64_read(&nz_smap_skipped_disabled));
+    nz_sb_printf(sb, "smap_skipped_no_rule=%llu\n",
+                 atomic64_read(&nz_smap_skipped_no_rule));
+    nz_sb_printf(sb, "smap_last_pid=%d\n", atomic_read(&nz_smap_last_pid));
+    nz_sb_printf(sb, "probe_stats=%u\n", READ_ONCE(nz_vma_probe_stats) ? 1 : 0);
+    nz_sb_printf(sb, "probe_ns=%llu\n", atomic64_read(&nz_vma_probe_ns));
+    nz_sb_printf(sb, "probe_total_us=%llu\n",
+                 atomic64_read(&nz_vma_probe_total_us));
+    nz_sb_printf(sb, "probe_max_us=%llu\n",
+                 atomic64_read(&nz_vma_probe_max_us));
     nz_sb_printf(sb, "spoofed=%llu\n", atomic64_read(&nz_vma_spoofed));
     nz_sb_printf(sb, "hidden=%llu\n", atomic64_read(&nz_vma_hidden));
     nz_sb_printf(sb, "nmissed=%d\n", nz_vma_probe_active ? nz_vma_probe.nmissed : 0);
@@ -487,15 +596,82 @@ int nz_vma_hide_format_status(struct nz_strbuf *sb) {
     return 0;
 }
 
+static int nz_vma_register_probes_locked(void) {
+    int ret;
+
+    if (!nz_vma_probe_active) {
+        nz_vma_probe.kp.addr = NULL;
+        nz_vma_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_vma_probe);
+        if (ret) {
+            nz_pr_err("neozygisk_vma_hide: show_map_vma kretprobe failed: %d\n",
+                      ret);
+            return ret;
+        }
+        nz_vma_probe_active = true;
+    }
+    if (!nz_smap_probe_active) {
+        nz_smap_probe.kp.addr = NULL;
+        nz_smap_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_smap_probe);
+        if (ret) {
+            nz_smap_probe_active = false;
+            nz_pr_warn("neozygisk_vma_hide: show_smap kretprobe unavailable: %d\n",
+                       ret);
+        } else {
+            nz_smap_probe_active = true;
+        }
+    }
+    return 0;
+}
+
+static void nz_vma_unregister_probes_locked(void) {
+    if (nz_smap_probe_active) {
+        unregister_kretprobe(&nz_smap_probe);
+        nz_smap_probe_active = false;
+    }
+    if (nz_vma_probe_active) {
+        unregister_kretprobe(&nz_vma_probe);
+        nz_vma_probe_active = false;
+    }
+}
+
 int nz_vma_hide_handle_cmd(char *p) {
     char *tok;
 
     if (!READ_ONCE(nz_vma_active)) return -ENODEV;
 
     if (!strcmp(p, "on") || !strcmp(p, "enable=1")) {
-        WRITE_ONCE(nz_vma_hide_enabled, true);
+        int ret;
+        mutex_lock(&nz_vma_probe_lock);
+        ret = nz_vma_register_probes_locked();
+        WRITE_ONCE(nz_vma_hide_enabled, ret == 0);
+        mutex_unlock(&nz_vma_probe_lock);
+        if (ret) return ret;
     } else if (!strcmp(p, "off") || !strcmp(p, "enable=0")) {
+        mutex_lock(&nz_vma_probe_lock);
         WRITE_ONCE(nz_vma_hide_enabled, false);
+        smp_mb();
+        nz_vma_unregister_probes_locked();
+        mutex_unlock(&nz_vma_probe_lock);
+    } else if (!strcmp(p, "probe_stats on") || !strcmp(p, "probe_stats=1")) {
+        WRITE_ONCE(nz_vma_probe_stats, true);
+    } else if (!strcmp(p, "probe_stats off") || !strcmp(p, "probe_stats=0")) {
+        WRITE_ONCE(nz_vma_probe_stats, false);
+    } else if (!strcmp(p, "probe_stats reset")) {
+        atomic64_set(&nz_vma_probe_calls, 0);
+        atomic64_set(&nz_vma_probe_matches, 0);
+        atomic64_set(&nz_vma_skipped_disabled, 0);
+        atomic64_set(&nz_vma_skipped_no_rule, 0);
+        atomic64_set(&nz_vma_probe_ns, 0);
+        atomic64_set(&nz_vma_probe_total_us, 0);
+        atomic64_set(&nz_vma_probe_max_us, 0);
+        atomic64_set(&nz_smap_probe_calls, 0);
+        atomic64_set(&nz_smap_probe_matches, 0);
+        atomic64_set(&nz_smap_skipped_disabled, 0);
+        atomic64_set(&nz_smap_skipped_no_rule, 0);
+        atomic_set(&nz_vma_last_pid, 0);
+        atomic_set(&nz_smap_last_pid, 0);
     } else if (!strcmp(p, "clear")) {
         nz_vma_clear_all();
     } else if (!strncmp(p, "clear_pid ", 10)) {
@@ -556,20 +732,11 @@ int nz_vma_hide_init(void) {
     INIT_WORK(&nz_vma_free_work, nz_vma_free_work_fn);
     INIT_DELAYED_WORK(&nz_vma_gc_work, nz_vma_gc_work_fn);
 
-    ret = register_kretprobe(&nz_vma_probe);
-    if (ret) {
-        nz_vma_probe_active = false;
-        nz_pr_err("neozygisk_vma_hide: show_map_vma kretprobe failed: %d\n", ret);
-        return ret;
-    }
-    nz_vma_probe_active = true;
-
-    ret = register_kretprobe(&nz_smap_probe);
-    if (ret) {
-        nz_smap_probe_active = false;
-        nz_pr_warn("neozygisk_vma_hide: show_smap kretprobe unavailable: %d\n", ret);
-    } else {
-        nz_smap_probe_active = true;
+    if (READ_ONCE(nz_vma_hide_enabled)) {
+        mutex_lock(&nz_vma_probe_lock);
+        ret = nz_vma_register_probes_locked();
+        mutex_unlock(&nz_vma_probe_lock);
+        if (ret) return ret;
     }
 
     WRITE_ONCE(nz_vma_active, true);
@@ -584,14 +751,9 @@ void nz_vma_hide_exit(void) {
     WRITE_ONCE(nz_vma_active, false);
     smp_mb();
 
-    if (nz_smap_probe_active) {
-        unregister_kretprobe(&nz_smap_probe);
-        nz_smap_probe_active = false;
-    }
-    if (nz_vma_probe_active) {
-        unregister_kretprobe(&nz_vma_probe);
-        nz_vma_probe_active = false;
-    }
+    mutex_lock(&nz_vma_probe_lock);
+    nz_vma_unregister_probes_locked();
+    mutex_unlock(&nz_vma_probe_lock);
 
     /* Cancel delayed GC only after all probes, tracepoints, and proc writers are gone. */
     cancel_delayed_work_sync(&nz_vma_gc_work);

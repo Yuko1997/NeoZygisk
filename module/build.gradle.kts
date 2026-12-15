@@ -143,6 +143,43 @@ androidComponents.onVariants { variant ->
         from(moduleDir)
     }
 
+    // WebUI assets are read from disk by the manager, so replacing only webroot leaves the
+    // live monitor, daemon, injector, and kernel module untouched. Executable updates still
+    // require the cold-reboot path.
+    task("hotInstallWebUI$variantCapped") {
+        group = "module"
+        dependsOn(prepareModuleFilesTask)
+        doLast {
+            val sourceDir = moduleDir.get().dir("webroot").asFile
+            check(sourceDir.isDirectory) { "WebUI output not found: $sourceDir" }
+            val files = sourceDir.listFiles().orEmpty()
+            check(files.isNotEmpty()) { "WebUI output is empty: $sourceDir" }
+
+            val remoteTemp = "/data/local/tmp/neozygisk-webui-$variantLowered"
+            val remoteWebroot = "/data/adb/modules/$moduleId/webroot"
+
+            providers.exec {
+                commandLine("adb", "shell", "rm", "-rf", remoteTemp)
+            }.result.get().assertNormalExitValue()
+            providers.exec {
+                commandLine("adb", "shell", "mkdir", "-p", remoteTemp)
+            }.result.get().assertNormalExitValue()
+
+            val pushArgs = listOf("adb", "push") + files.map { it.absolutePath } + remoteTemp
+            providers.exec {
+                commandLine(*pushArgs.toTypedArray())
+            }.result.get().assertNormalExitValue()
+
+            providers.exec {
+                commandLine(
+                    "adb", "shell", "su", "-c",
+                    "test -d '$remoteWebroot' && cp -f '$remoteTemp'/* '$remoteWebroot'/ && " +
+                        "chmod 0644 '$remoteWebroot'/*"
+                )
+            }.result.get().assertNormalExitValue()
+        }
+    }
+
     val pushTask = task<Exec>("push$variantCapped") {
         group = "module"
         dependsOn(zipTask)

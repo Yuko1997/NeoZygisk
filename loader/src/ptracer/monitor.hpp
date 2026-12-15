@@ -232,6 +232,7 @@ private:
     void write_abi_status_section(std::string &status_text, std::string &daemon_detail,
                                   const Status &daemon_status, bool include_daemon_detail);
     void write_native_status_section(std::string &status_text);
+    const char *module_status_emoji(const Status &daemon_status) const;
     bool steady_detach_ready(long long now_ms) const;
     bool check_steady_watch(long long now_ms);
     bool retry_steady_tracking();
@@ -252,6 +253,12 @@ private:
     std::string monitor_stop_reason_;
     std::string prop_path_;
     std::string status_path_;
+    std::string module_prop_path_;
+    std::string last_mod_prop_emoji_;
+    ino_t last_mod_prop_ino_ = 0;
+    long long last_mod_prop_mtime_sec_ = 0;
+    long long last_mod_prop_mtime_nsec_ = 0;
+    off_t last_mod_prop_size_ = 0;
     // The status readout, in the order it is rendered: the module's own metadata, then
     // the live state, then whatever the daemon reports, then the closing description.
     std::string metadata_section_;

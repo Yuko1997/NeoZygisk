@@ -94,6 +94,8 @@ int nz_compat_anon_inode_getfd(const char *name,
 int nz_compat_copy_from_kernel_nofault(void *dst, const void *src, size_t size);
 int nz_compat_copy_from_user_nofault(void *dst, const void __user *src,
                                      size_t size);
+int nz_compat_copy_to_user_nofault(void __user *dst, const void *src,
+                                   size_t size);
 long nz_compat_strncpy_from_user_nofault(char *dst, const void __user *src,
                                          long count);
 int nz_compat_clear_user_nofault(void __user *dst, size_t size);

@@ -37,6 +37,8 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/uio.h>
+#include <linux/uidgid.h>
 #include <linux/workqueue.h>
 
 #include "neozygisk_kernel.h"
@@ -101,9 +103,15 @@ static atomic_t nz_vma_last_pid = ATOMIC_INIT(0);
 static atomic_t nz_smap_last_pid = ATOMIC_INIT(0);
 static atomic64_t nz_vma_spoofed = ATOMIC64_INIT(0);
 static atomic64_t nz_vma_hidden = ATOMIC64_INIT(0);
+static atomic64_t nz_mincore_hidden = ATOMIC64_INIT(0);
+static atomic64_t nz_vmread_blocked = ATOMIC64_INIT(0);
 static bool nz_vma_active;
 static bool nz_vma_probe_active;
 static bool nz_smap_probe_active;
+#if defined(__aarch64__)
+static bool nz_mincore_probe_active;
+static bool nz_vmread_probe_active;
+#endif
 static DEFINE_MUTEX(nz_vma_probe_lock);
 
 static void nz_vma_note_elapsed(u64 start_ns) {
@@ -442,6 +450,207 @@ static struct kretprobe nz_smap_probe = {
     .kp.symbol_name = "show_smap",
 };
 
+#if defined(__aarch64__)
+struct nz_mincore_inst {
+    bool active;
+    unsigned long start;
+    unsigned long end;
+    unsigned char __user *vec;
+};
+
+static bool nz_mm_has_hide_overlap_rcu(struct mm_struct *mm,
+                                       unsigned long start,
+                                       unsigned long end) {
+    struct nz_vma_rule *rule;
+
+    hash_for_each_possible_rcu(nz_vma_ht, rule, hnode, (unsigned long) mm) {
+        if (rule->mm == mm && rule->mode == NZ_VMA_MODE_HIDE &&
+            start < rule->end && rule->start < end)
+            return true;
+    }
+    return false;
+}
+
+static int nz_mincore_entry(struct kretprobe_instance *ri,
+                            struct pt_regs *regs) {
+    struct nz_mincore_inst *inst = (struct nz_mincore_inst *) ri->data;
+    const struct pt_regs *syscall_regs = (const struct pt_regs *) regs->regs[0];
+    unsigned long start, len, aligned_len, end;
+    unsigned char __user *vec;
+    bool match;
+
+    inst->active = false;
+    if (!READ_ONCE(nz_vma_hide_enabled) || atomic_read(&nz_vma_rule_count) == 0)
+        return 1;
+    if (!current->mm || !syscall_regs) return 1;
+
+    start = (unsigned long) syscall_regs->regs[0];
+    len = (unsigned long) syscall_regs->regs[1];
+    vec = (unsigned char __user *) syscall_regs->regs[2];
+
+    if (!vec || !len || (start & ~PAGE_MASK)) return 1;
+    aligned_len = PAGE_ALIGN(len);
+    if (aligned_len < len || start + aligned_len < start) return 1;
+    end = start + aligned_len;
+
+    rcu_read_lock();
+    match = nz_mm_has_hide_overlap_rcu(current->mm, start, end);
+    rcu_read_unlock();
+
+    if (!match) return 1;
+    inst->active = true;
+    inst->start = start;
+    inst->end = end;
+    inst->vec = vec;
+    return 0;
+}
+
+static int nz_mincore_return(struct kretprobe_instance *ri,
+                             struct pt_regs *regs) {
+    struct nz_mincore_inst *inst = (struct nz_mincore_inst *) ri->data;
+    struct nz_vma_rule *rule;
+    struct mm_struct *mm;
+    long ret;
+    bool cleared = false;
+
+    if (!inst->active || !READ_ONCE(nz_vma_hide_enabled)) return 0;
+    ret = (long) regs_return_value(regs);
+    if (ret != 0) return 0;
+
+    mm = current->mm;
+    if (!mm) return 0;
+
+    /* Snapshot matching intervals on stack (max 16) to avoid uaccess under RCU. */
+    {
+        unsigned long ov_starts[16];
+        unsigned long ov_ends[16];
+        int count = 0;
+        int i;
+
+        rcu_read_lock();
+        hash_for_each_possible_rcu(nz_vma_ht, rule, hnode, (unsigned long) mm) {
+            if (rule->mm == mm && rule->mode == NZ_VMA_MODE_HIDE &&
+                inst->start < rule->end && rule->start < inst->end) {
+                if (count < 16) {
+                    ov_starts[count] = max(inst->start, rule->start);
+                    ov_ends[count] = min(inst->end, rule->end);
+                    count++;
+                }
+            }
+        }
+        rcu_read_unlock();
+
+        for (i = 0; i < count; i++) {
+            unsigned long p_start = (ov_starts[i] - inst->start) >> PAGE_SHIFT;
+            unsigned long p_end =
+                (ov_ends[i] - inst->start + PAGE_SIZE - 1) >> PAGE_SHIFT;
+            if (p_end > p_start) {
+                if (nz_compat_clear_user_nofault(inst->vec + p_start,
+                                                 p_end - p_start) == 0)
+                    cleared = true;
+            }
+        }
+    }
+
+    if (cleared) atomic64_inc(&nz_mincore_hidden);
+    return 0;
+}
+
+static struct kretprobe nz_mincore_probe = {
+    .entry_handler = nz_mincore_entry,
+    .handler = nz_mincore_return,
+    .data_size = sizeof(struct nz_mincore_inst),
+    .maxactive = NZ_VMA_MAXACTIVE,
+    .kp.symbol_name = "__arm64_sys_mincore",
+};
+
+struct nz_vmread_inst {
+    bool block;
+};
+
+static int nz_vmread_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct nz_vmread_inst *inst = (struct nz_vmread_inst *) ri->data;
+    const struct pt_regs *syscall_regs = (const struct pt_regs *) regs->regs[0];
+    pid_t target_pid;
+    const struct iovec __user *rvec;
+    unsigned long riovcnt, i, max_check;
+    uid_t uid;
+    bool hit = false;
+    int bkt;
+    struct nz_vma_rule *rule;
+
+    inst->block = false;
+    if (!READ_ONCE(nz_vma_hide_enabled) || atomic_read(&nz_vma_rule_count) == 0)
+        return 1;
+    if (!syscall_regs) return 1;
+
+    uid = from_kuid_munged(&init_user_ns, current_fsuid());
+    if (uid < 10000u) return 1;
+
+    target_pid = (pid_t) syscall_regs->regs[0];
+    if (target_pid <= 0 || target_pid == current->tgid) return 1;
+
+    rvec = (const struct iovec __user *) syscall_regs->regs[3];
+    riovcnt = (unsigned long) syscall_regs->regs[4];
+    if (!rvec || riovcnt == 0) return 1;
+
+    /* Quick check: does target_pid have any HIDE rule? */
+    rcu_read_lock();
+    hash_for_each_rcu(nz_vma_ht, bkt, rule, hnode) {
+        if (rule->tgid == target_pid && rule->mode == NZ_VMA_MODE_HIDE) {
+            hit = true;
+            break;
+        }
+    }
+    rcu_read_unlock();
+    if (!hit) return 1;
+
+    max_check = min_t(unsigned long, riovcnt, 16);
+    for (i = 0; i < max_check; i++) {
+        struct iovec iov;
+        unsigned long r_start, r_end;
+
+        if (nz_compat_copy_from_user_nofault(&iov, &rvec[i], sizeof(iov)))
+            break;
+        if (!iov.iov_len) continue;
+        r_start = (unsigned long) iov.iov_base;
+        r_end = r_start + iov.iov_len;
+        if (r_end < r_start) r_end = ULONG_MAX;
+
+        rcu_read_lock();
+        hash_for_each_rcu(nz_vma_ht, bkt, rule, hnode) {
+            if (rule->tgid == target_pid && rule->mode == NZ_VMA_MODE_HIDE &&
+                r_start < rule->end && rule->start < r_end) {
+                inst->block = true;
+                break;
+            }
+        }
+        rcu_read_unlock();
+        if (inst->block) return 0;
+    }
+
+    return 1;
+}
+
+static int nz_vmread_return(struct kretprobe_instance *ri,
+                            struct pt_regs *regs) {
+    struct nz_vmread_inst *inst = (struct nz_vmread_inst *) ri->data;
+
+    if (!inst->block || !READ_ONCE(nz_vma_hide_enabled)) return 0;
+    regs_set_return_value(regs, (unsigned long) -EFAULT);
+    atomic64_inc(&nz_vmread_blocked);
+    return 0;
+}
+
+static struct kretprobe nz_vmread_probe = {
+    .entry_handler = nz_vmread_entry,
+    .handler = nz_vmread_return,
+    .data_size = sizeof(struct nz_vmread_inst),
+    .maxactive = NZ_VMA_MAXACTIVE,
+    .kp.symbol_name = "__arm64_sys_process_vm_readv",
+};
+#endif
+
 static struct mm_struct *nz_lookup_tgid_mm(pid_t tgid) {
     struct pid *pid_struct;
     struct task_struct *task;
@@ -589,6 +798,14 @@ int nz_vma_hide_format_status(struct nz_strbuf *sb) {
                  atomic64_read(&nz_vma_probe_max_us));
     nz_sb_printf(sb, "spoofed=%llu\n", atomic64_read(&nz_vma_spoofed));
     nz_sb_printf(sb, "hidden=%llu\n", atomic64_read(&nz_vma_hidden));
+    nz_sb_printf(sb, "mincore_hidden=%llu\n",
+                 atomic64_read(&nz_mincore_hidden));
+    nz_sb_printf(sb, "vmread_blocked=%llu\n",
+                 atomic64_read(&nz_vmread_blocked));
+#if defined(__aarch64__)
+    nz_sb_printf(sb, "mincore_active=%u\n", nz_mincore_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "vmread_active=%u\n", nz_vmread_probe_active ? 1 : 0);
+#endif
     nz_sb_printf(sb, "nmissed=%d\n", nz_vma_probe_active ? nz_vma_probe.nmissed : 0);
     nz_sb_printf(sb, "smap_nmissed=%d\n",
                  nz_smap_probe_active ? nz_smap_probe.nmissed : 0);
@@ -622,10 +839,46 @@ static int nz_vma_register_probes_locked(void) {
             nz_smap_probe_active = true;
         }
     }
+#if defined(__aarch64__)
+    if (!nz_mincore_probe_active) {
+        nz_mincore_probe.kp.addr = NULL;
+        nz_mincore_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_mincore_probe);
+        if (ret) {
+            nz_mincore_probe_active = false;
+            nz_pr_warn("neozygisk_vma_hide: mincore kretprobe unavailable: %d\n",
+                       ret);
+        } else {
+            nz_mincore_probe_active = true;
+        }
+    }
+    if (!nz_vmread_probe_active) {
+        nz_vmread_probe.kp.addr = NULL;
+        nz_vmread_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_vmread_probe);
+        if (ret) {
+            nz_vmread_probe_active = false;
+            nz_pr_warn("neozygisk_vma_hide: process_vm_readv kretprobe unavailable: %d\n",
+                       ret);
+        } else {
+            nz_vmread_probe_active = true;
+        }
+    }
+#endif
     return 0;
 }
 
 static void nz_vma_unregister_probes_locked(void) {
+#if defined(__aarch64__)
+    if (nz_vmread_probe_active) {
+        unregister_kretprobe(&nz_vmread_probe);
+        nz_vmread_probe_active = false;
+    }
+    if (nz_mincore_probe_active) {
+        unregister_kretprobe(&nz_mincore_probe);
+        nz_mincore_probe_active = false;
+    }
+#endif
     if (nz_smap_probe_active) {
         unregister_kretprobe(&nz_smap_probe);
         nz_smap_probe_active = false;

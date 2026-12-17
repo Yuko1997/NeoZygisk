@@ -24,7 +24,9 @@
 #include <linux/atomic.h>
 #include <linux/cred.h>
 #include <linux/dcache.h>
+#include <linux/dirent.h>
 #include <linux/errno.h>
+#include <linux/fdtable.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -105,6 +107,7 @@ static bool nz_perm_probe_active;
 #if defined(__aarch64__)
 static bool nz_fstatat_probe_active;
 static bool nz_statx_probe_active;
+static bool nz_getdents64_probe_active;
 #endif
 static bool nz_path_probe_stats;
 static DEFINE_MUTEX(nz_path_probe_lock);
@@ -715,6 +718,207 @@ static struct kretprobe nz_statx_probe = {
     .maxactive = NZ_HIDE_MAXACTIVE,
     .kp.symbol_name = "__arm64_sys_statx",
 };
+
+struct nz_getdents_instance {
+    bool active;
+    bool self_hidden;
+    struct inode *dir_inode;
+    void __user *user_buf;
+};
+
+static bool nz_dir_has_hidden_child_rcu(const struct inode *dir_inode,
+                                        bool *is_self) {
+    struct path *target;
+    struct nz_extra_path *extra;
+    struct dentry *td;
+    struct inode *ti;
+
+    *is_self = false;
+    target = nz_target_get();
+    if (target && target->dentry) {
+        td = target->dentry;
+        ti = d_inode(td);
+        if (ti && ti == dir_inode) {
+            *is_self = true;
+            return true;
+        }
+        if (td->d_parent && d_inode(td->d_parent) == dir_inode) return true;
+    }
+
+    if (atomic_read(&nz_extra_count) > 0) {
+        list_for_each_entry_rcu(extra, &nz_extra_paths, list) {
+            if (!extra->resolved || !extra->path.dentry) continue;
+            td = extra->path.dentry;
+            ti = d_inode(td);
+            if (ti && ti == dir_inode) {
+                *is_self = true;
+                return true;
+            }
+            if (td->d_parent && d_inode(td->d_parent) == dir_inode)
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool nz_dirent_matches_hidden_rcu(const struct inode *dir_inode,
+                                         u64 d_ino, const char *name,
+                                         size_t name_max) {
+    struct path *target;
+    struct nz_extra_path *extra;
+    struct dentry *td;
+    struct inode *ti;
+    size_t name_len = strnlen(name, name_max);
+
+    if (name_len == 0 || name_len >= name_max) return false;
+
+    target = nz_target_get();
+    if (target && target->dentry) {
+        td = target->dentry;
+        if (td->d_parent && d_inode(td->d_parent) == dir_inode) {
+            ti = d_inode(td);
+            if ((ti && ti->i_ino == d_ino) ||
+                (td->d_name.len == name_len &&
+                 !memcmp(td->d_name.name, name, name_len)))
+                return true;
+        }
+    }
+
+    if (atomic_read(&nz_extra_count) > 0) {
+        list_for_each_entry_rcu(extra, &nz_extra_paths, list) {
+            if (!extra->resolved || !extra->path.dentry) continue;
+            td = extra->path.dentry;
+            if (td->d_parent && d_inode(td->d_parent) == dir_inode) {
+                ti = d_inode(td);
+                if ((ti && ti->i_ino == d_ino) ||
+                    (td->d_name.len == name_len &&
+                     !memcmp(td->d_name.name, name, name_len)))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int nz_getdents64_entry(struct kretprobe_instance *ri,
+                               struct pt_regs *regs) {
+    struct nz_getdents_instance *inst =
+        (struct nz_getdents_instance *) ri->data;
+    const struct pt_regs *syscall_regs = (const struct pt_regs *) regs->regs[0];
+    unsigned int fd;
+    struct file *f;
+    struct inode *dir_inode;
+    bool self_hidden = false;
+    bool match = false;
+    uid_t uid;
+
+    inst->active = false;
+    inst->self_hidden = false;
+    inst->dir_inode = NULL;
+    inst->user_buf = NULL;
+
+    if (!READ_ONCE(nz_path_hide_enabled)) return 1;
+    uid = from_kuid_munged(&init_user_ns, current_fsuid());
+    if (!nz_uid_hidden(uid)) return 1;
+    if (!current->files || !syscall_regs) return 1;
+
+    fd = (unsigned int) syscall_regs->regs[0];
+    inst->user_buf = (void __user *) syscall_regs->regs[1];
+    if (!inst->user_buf) return 1;
+
+    rcu_read_lock();
+    f = files_lookup_fd_rcu(current->files, fd);
+    if (f && f->f_path.dentry) {
+        dir_inode = d_inode(f->f_path.dentry);
+        if (dir_inode) {
+            match = nz_dir_has_hidden_child_rcu(dir_inode, &self_hidden);
+            if (match) inst->dir_inode = dir_inode;
+        }
+    }
+    rcu_read_unlock();
+
+    if (!match) return 1;
+    inst->active = true;
+    inst->self_hidden = self_hidden;
+    return 0;
+}
+
+static int nz_getdents64_return(struct kretprobe_instance *ri,
+                                struct pt_regs *regs) {
+    struct nz_getdents_instance *inst =
+        (struct nz_getdents_instance *) ri->data;
+    long ret;
+    u8 *kbuf;
+    size_t pos = 0;
+    size_t out_pos = 0;
+    bool modified = false;
+
+    if (!inst->active || !READ_ONCE(nz_path_hide_enabled)) return 0;
+
+    ret = (long) regs_return_value(regs);
+    if (ret <= 0) return 0;
+
+    if (inst->self_hidden) {
+        regs_set_return_value(regs, (unsigned long) -ENOENT);
+        atomic64_inc(&nz_hidden);
+        return 0;
+    }
+
+    if ((size_t) ret > 131072) return 0;
+    kbuf = kmalloc((size_t) ret, GFP_ATOMIC);
+    if (!kbuf) return 0;
+
+    if (nz_compat_copy_from_user_nofault(kbuf, inst->user_buf, (size_t) ret)) {
+        kfree(kbuf);
+        return 0;
+    }
+
+    rcu_read_lock();
+    while (pos + offsetof(struct linux_dirent64, d_name) < (size_t) ret) {
+        struct linux_dirent64 *d = (struct linux_dirent64 *) (kbuf + pos);
+        unsigned short reclen = d->d_reclen;
+        size_t name_max;
+        bool hide_entry;
+
+        if (reclen < offsetof(struct linux_dirent64, d_name) + 1 ||
+            pos + reclen > (size_t) ret) {
+            modified = false;
+            break;
+        }
+
+        name_max = reclen - offsetof(struct linux_dirent64, d_name);
+        hide_entry = nz_dirent_matches_hidden_rcu(inst->dir_inode, d->d_ino,
+                                                  d->d_name, name_max);
+        if (hide_entry) {
+            modified = true;
+        } else {
+            if (out_pos != pos) memmove(kbuf + out_pos, kbuf + pos, reclen);
+            out_pos += reclen;
+        }
+        pos += reclen;
+    }
+    rcu_read_unlock();
+
+    if (modified) {
+        if (out_pos == 0 ||
+            nz_compat_copy_to_user_nofault(inst->user_buf, kbuf, out_pos) ==
+                0) {
+            regs_set_return_value(regs, (unsigned long) out_pos);
+            atomic64_inc(&nz_hidden);
+        }
+    }
+
+    kfree(kbuf);
+    return 0;
+}
+
+static struct kretprobe nz_getdents64_probe = {
+    .entry_handler = nz_getdents64_entry,
+    .handler = nz_getdents64_return,
+    .data_size = sizeof(struct nz_getdents_instance),
+    .maxactive = NZ_HIDE_MAXACTIVE,
+    .kp.symbol_name = "__arm64_sys_getdents64",
+};
 #endif
 
 int nz_path_hide_format_status(struct nz_strbuf *sb) {
@@ -738,6 +942,8 @@ int nz_path_hide_format_status(struct nz_strbuf *sb) {
 #if defined(__aarch64__)
     nz_sb_printf(sb, "fstatat_active=%u\n", nz_fstatat_probe_active ? 1 : 0);
     nz_sb_printf(sb, "statx_active=%u\n", nz_statx_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "getdents64_active=%u\n",
+                 nz_getdents64_probe_active ? 1 : 0);
 #endif
     nz_sb_printf(sb, "probe_stats=%u\n", READ_ONCE(nz_path_probe_stats) ? 1 : 0);
     nz_sb_printf(sb, "probe_calls=%llu\n", atomic64_read(&nz_path_probe_calls));
@@ -820,12 +1026,29 @@ static int nz_path_register_probes_locked(void) {
             nz_statx_probe_active = true;
         }
     }
+    if (!nz_getdents64_probe_active) {
+        nz_getdents64_probe.kp.addr = NULL;
+        nz_getdents64_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_getdents64_probe);
+        if (ret) {
+            nz_getdents64_probe_active = false;
+            nz_pr_warn(
+                "neozygisk_path_hide: getdents64 kretprobe unavailable: %d\n",
+                ret);
+        } else {
+            nz_getdents64_probe_active = true;
+        }
+    }
 #endif
     return 0;
 }
 
 static void nz_path_unregister_probes_locked(void) {
 #if defined(__aarch64__)
+    if (nz_getdents64_probe_active) {
+        unregister_kretprobe(&nz_getdents64_probe);
+        nz_getdents64_probe_active = false;
+    }
     if (nz_statx_probe_active) {
         unregister_kretprobe(&nz_statx_probe);
         nz_statx_probe_active = false;

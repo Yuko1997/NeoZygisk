@@ -123,7 +123,13 @@ int nz_compat_mnt_init(void) {
 }
 
 int nz_compat_vma_init(void) {
-    return nz_compat_require(&nz_mmdrop_addr, "__mmdrop");
+    int ret = nz_compat_require(&nz_mmdrop_addr, "__mmdrop");
+    if (ret) return ret;
+    ret = nz_compat_require(&nz_copy_from_user_nofault_addr,
+                            "copy_from_user_nofault");
+    if (ret) return ret;
+    return nz_compat_require(&nz_copy_to_user_nofault_addr,
+                             "copy_to_user_nofault");
 }
 
 int nz_compat_fd_init(void) {
@@ -216,6 +222,14 @@ static long __nocfi nz_call_copy_to_user_nofault(unsigned long fn_addr,
                                                  void __user *dst,
                                                  const void *src, size_t size) {
     return ((nz_copy_to_user_nofault_fn) fn_addr)(dst, src, size);
+}
+
+int nz_compat_copy_to_user_nofault(void __user *dst, const void *src,
+                                   size_t size) {
+    unsigned long fn_addr = READ_ONCE(nz_copy_to_user_nofault_addr);
+
+    if (!dst || !src || !size || !fn_addr) return -ENOENT;
+    return (int) nz_call_copy_to_user_nofault(fn_addr, dst, src, size);
 }
 
 int nz_compat_clear_user_nofault(void __user *dst, size_t size) {

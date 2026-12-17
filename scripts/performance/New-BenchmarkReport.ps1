@@ -289,8 +289,12 @@ foreach ($variant in $variants) {
         }
         $totalPss = $totalPss / 1024.0
     }
+    $monitor = $idle.ProcessRows | Where-Object Role -eq "monitor" | Select-Object -First 1
     $idleRows += ,@(
         $variant.Name,
+        (Format-Number -Value $idle.ElapsedSeconds -Decimals 2),
+        (Format-Number -Value $monitor.UserCpuMs),
+        (Format-Number -Value $monitor.SystemCpuMs),
         (Format-Number -Value $idle.MonitorCpuMs -Decimals 1),
         (Format-Number -Value $idle.DaemonCpuMs -Decimals 1),
         (Format-Number -Value $idle.CompanionCpuMs -Decimals 1),
@@ -505,7 +509,7 @@ $lines.Add((New-MarkdownTable -Headers @("变体", "干净样本", "污染样本
 $lines.Add("")
 $lines.Add("## 汇总")
 $lines.Add("")
-$lines.Add((New-MarkdownTable -Headers @("变体", "内核", "配置", "启动到 status OK (ms)", "应用 P50 (ms)", "应用 P95 (ms)", "相对 userland", "$($run.Parameters.IdleSeconds) s idle CPU (ms)", "idle PSS (MB)") -Rows $summaryRows) -join "`n")
+$lines.Add((New-MarkdownTable -Headers @("变体", "内核", "配置", "启动到 status OK (ms)", "应用 P50 (ms)", "应用 P95 (ms)", "相对 userland", "$($run.Parameters.IdleSeconds) s idle CPU (ms)", "idle PSS (MiB)") -Rows $summaryRows) -join "`n")
 $lines.Add("")
 $measurementSummary = (@($variants | ForEach-Object { "$($_.Name) $(Format-Number -Value $_.MeasurementSeconds -Decimals 1) s" }) -join "，")
 $measurementLimit = if ($run.Parameters.MaxVariantSeconds) { $run.Parameters.MaxVariantSeconds } else { 180 }
@@ -536,7 +540,7 @@ $lines.Add((New-MarkdownTable -Headers @("对比", "应用数", "中位差", "�
 $lines.Add("")
 $lines.Add("## Idle 资源")
 $lines.Add("")
-$lines.Add((New-MarkdownTable -Headers @("变体", "monitor CPU (ms)", "daemon CPU (ms)", "companions CPU (ms)", "总 CPU (ms)", "monitor PSS (MB)", "daemon PSS (MB)", "companions PSS (MB)", "总 PSS (MB)", "companion 数", "idle 起 CPU (%)", "idle 末 CPU (%)") -Rows $idleRows) -join "`n")
+$lines.Add((New-MarkdownTable -Headers @("变体", "实测窗口 (s)", "monitor 用户态 (ms)", "monitor 内核态 (ms)", "monitor CPU (ms)", "daemon CPU (ms)", "companions CPU (ms)", "总 CPU (ms)", "monitor PSS (KiB)", "daemon PSS (KiB)", "companions PSS (KiB)", "总 PSS (MiB)", "companion 数", "idle 起 CPU (%)", "idle 末 CPU (%)") -Rows $idleRows) -join "`n")
 $lines.Add("")
 $lines.Add('## `/proc` 读取')
 $lines.Add("")

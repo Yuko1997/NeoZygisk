@@ -824,46 +824,53 @@ function Measure-Idle {
         throw "monitor or daemon process is missing"
     }
     $tracked = @($pids.Monitor[0], $pids.Daemon[0]) + @($pids.Companions)
-    $startSamples = @()
-    foreach ($processId in $tracked) {
-        $startSamples += Read-ProcessSample -ProcessId $processId -ClockTicks $ClockTicks
-    }
     $batteryStart = Get-BatteryState
     $thermalStart = Get-ThermalState
     $systemStart = Get-CpuBusySample -Milliseconds 2000
     $loadStart = Get-LoadAverage
     $topStart = @(Get-TopProcessLines -Count 5)
-    $uptimeStart = Get-SystemUptimeSeconds
+    if ($ClockTicks -le 0) { throw "Invalid CLK_TCK" }
+    $startedAt = Get-UtcTimestamp
+    $before = Read-ProcessCounters -ProcessIds $tracked
     Start-Sleep -Seconds $Seconds
-    $endSamples = @()
-    foreach ($processId in $tracked) {
-        $endSamples += Read-ProcessSample -ProcessId $processId -ClockTicks $ClockTicks
-    }
+    $after = Read-ProcessCounters -ProcessIds $tracked
+    $uptimeStart = $before.Uptime
+    $uptimeEnd = $after.Uptime
+    if ($uptimeEnd -le $uptimeStart) { throw "Invalid idle window" }
     $batteryEnd = Get-BatteryState
     $thermalEnd = Get-ThermalState
     $systemEnd = Get-CpuBusySample -Milliseconds 2000
     $loadEnd = Get-LoadAverage
     $topEnd = @(Get-TopProcessLines -Count 5)
     $heavyEnd = @(Get-HeavyProcessLines)
-    $uptimeEnd = Get-SystemUptimeSeconds
 
     $rows = @()
     for ($index = 0; $index -lt $tracked.Count; $index++) {
-        $start = $startSamples[$index]
-        $end = $endSamples[$index]
+        $processId = [int]$tracked[$index]
+        $start = $before.Samples[$processId]
+        $end = $after.Samples[$processId]
+        if (!$start -or !$end -or $start.StartTicks -ne $end.StartTicks) {
+            throw "Missing or replaced idle process $processId"
+        }
+        $userMs = ($end.UserTicks - $start.UserTicks) * 1000.0 / $ClockTicks
+        $systemMs = ($end.SystemTicks - $start.SystemTicks) * 1000.0 / $ClockTicks
+        $memory = Read-ProcessMemory -ProcessId $processId
         $rows += [pscustomobject]@{
             ProcessId = $tracked[$index]
             Role = if ($index -eq 0) { "monitor" } elseif ($index -eq 1) { "daemon" } else { "companion" }
-            CpuMs = if ($null -ne $start -and $null -ne $end) { $end.CpuMs - $start.CpuMs } else { $null }
-            PssKb = if ($null -ne $end) { $end.PssKb } else { $null }
-            RssKb = if ($null -ne $end) { $end.RssKb } else { $null }
-            Threads = if ($null -ne $end) { $end.Threads } else { $null }
-            FdCount = if ($null -ne $end) { $end.FdCount } else { $null }
+            UserCpuMs = $userMs
+            SystemCpuMs = $systemMs
+            CpuMs = $userMs + $systemMs
+            PssKb = $memory.PssKb
+            RssKb = $memory.RssKb
+            Threads = $end.Threads
+            FdCount = $memory.FdCount
         }
     }
     $result = [pscustomobject]@{
         Seconds = $Seconds
-        StartedAtUtc = Get-UtcTimestamp
+        ElapsedSeconds = $uptimeEnd - $uptimeStart
+        StartedAtUtc = $startedAt
         ProcessRows = $rows
         MonitorCpuMs = ($rows | Where-Object { $_.Role -eq "monitor" } | Measure-Object -Property CpuMs -Sum).Sum
         DaemonCpuMs = ($rows | Where-Object { $_.Role -eq "daemon" } | Measure-Object -Property CpuMs -Sum).Sum

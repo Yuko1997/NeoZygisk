@@ -546,22 +546,39 @@ function Get-StayAwakeSetting {
     return $value
 }
 
-function Read-ProcessSample {
-    param(
-        [Parameter(Mandatory)][int]$ProcessId,
-        [Parameter(Mandatory)][int]$ClockTicks
-    )
+function ConvertFrom-ProcessCounters {
+    param([string[]]$Lines)
 
-    $stat = @(Invoke-Adb -Arguments @("shell", "cat", "/proc/$ProcessId/stat") -AllowFailure)
-    if ($stat.Count -eq 0 -or $stat[0] -notmatch '\)\s+\S') {
-        return $null
+    $samples = @{}
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^(\d+) \(.*\) (\S .+)$') { continue }
+        $processId = [int]$Matches[1]
+        $fields = $Matches[2] -split '\s+'
+        if ($fields.Count -lt 20) { continue }
+        $samples[$processId] = [pscustomobject]@{
+            UserTicks = [long]$fields[11]
+            SystemTicks = [long]$fields[12]
+            Threads = [int]$fields[17]
+            StartTicks = [long]$fields[19]
+        }
     }
-    $fields = ($stat -join " ").Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
-    $owner = [pscustomobject]@{
-        Utime = [double]$fields[13]
-        Stime = [double]$fields[14]
-        Threads = [int]$fields[19]
+    return $samples
+}
+
+function Read-ProcessCounters {
+    param([int[]]$ProcessIds)
+
+    $paths = @($ProcessIds | ForEach-Object { "/proc/$_/stat" })
+    $lines = @(Invoke-Adb -Arguments (@("shell", "cat", "/proc/uptime") + $paths) -AllowFailure)
+    if (!$lines.Count -or $lines[0] -notmatch '^(\d+\.\d+) ') { throw "Missing device uptime" }
+    return [pscustomobject]@{
+        Uptime = [double]$Matches[1]
+        Samples = ConvertFrom-ProcessCounters -Lines $lines
     }
+}
+
+function Read-ProcessMemory {
+    param([int]$ProcessId)
 
     $status = @(Invoke-Adb -Arguments @("shell", "cat", "/proc/$ProcessId/status") -AllowFailure)
     $rssKb = $null
@@ -579,8 +596,6 @@ function Read-ProcessSample {
 
     return [pscustomobject]@{
         Pid = $ProcessId
-        CpuMs = if ($ClockTicks -gt 0) { (($owner.Utime + $owner.Stime) * 1000.0 / $ClockTicks) } else { $null }
-        Threads = $owner.Threads
         RssKb = $rssKb
         PssKb = $pssKb
         FdCount = $fdCount

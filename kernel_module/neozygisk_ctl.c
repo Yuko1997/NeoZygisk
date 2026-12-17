@@ -78,6 +78,9 @@ static int nz_ctl_dispatch_status(uint32_t target, struct nz_ctl_req *req) {
     case NZ_CTL_TARGET_FD_HIDE:
         ret = nz_fd_hide_format_status(&sb);
         break;
+    case NZ_CTL_TARGET_INJECT:
+        ret = nz_inject_format_status(&sb);
+        break;
     default:
         ret = -EINVAL;
         break;
@@ -129,6 +132,9 @@ static int nz_ctl_dispatch_cmd(uint32_t target, struct nz_ctl_req *req) {
     case NZ_CTL_TARGET_FD_HIDE:
         ret = nz_fd_hide_handle_cmd(cmd);
         break;
+    case NZ_CTL_TARGET_INJECT:
+        ret = nz_inject_handle_cmd(cmd);
+        break;
     default:
         ret = -EINVAL;
         break;
@@ -172,6 +178,41 @@ static void nz_ctl_task_work(struct callback_head *work) {
     case NZ_CTL_CMD_WRITE_CMD:
         ret = nz_ctl_dispatch_cmd(req.target, &req);
         break;
+    case NZ_CTL_CMD_INJECT_ARM: {
+        struct nz_inject_req ireq;
+        if (!req.buf_ptr || req.buf_len != sizeof(ireq)) {
+            ret = -EINVAL;
+            break;
+        }
+        if (copy_from_user(&ireq, (const void __user *)(uintptr_t)req.buf_ptr,
+                           sizeof(ireq))) {
+            ret = -EFAULT;
+            break;
+        }
+        ireq.lib_path[sizeof(ireq.lib_path) - 1] = '\0';
+        ireq.tmp_path[sizeof(ireq.tmp_path) - 1] = '\0';
+        ret = nz_inject_arm(&ireq);
+        if (ret == 0 &&
+            copy_to_user((void __user *)(uintptr_t)req.buf_ptr, &ireq,
+                         sizeof(ireq))) {
+            ret = -EFAULT;
+        }
+        break;
+    }
+    case NZ_CTL_CMD_P2_READ: {
+        struct nz_p2_read_req preq;
+        if (!req.buf_ptr || req.buf_len != sizeof(preq)) {
+            ret = -EINVAL;
+            break;
+        }
+        if (copy_from_user(&preq, (const void __user *)(uintptr_t)req.buf_ptr,
+                           sizeof(preq))) {
+            ret = -EFAULT;
+            break;
+        }
+        ret = nz_inject_p2_read(&preq);
+        break;
+    }
     default:
         ret = -EINVAL;
         break;

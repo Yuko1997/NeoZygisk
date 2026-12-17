@@ -13,6 +13,7 @@ extern bool nz_path_hide_enabled;
 extern bool nz_mnt_guard_enabled;
 extern bool nz_vma_hide_enabled;
 extern bool nz_fd_hide_enabled;
+extern bool nz_inject_enabled;
 extern bool nz_hide_module_enabled;
 extern bool nz_module_hidden;
 
@@ -138,6 +139,15 @@ void nz_fd_hide_on_exit(struct task_struct *task);
 bool nz_fd_hide_is_probe_active(void);
 int nz_fd_hide_format_status(struct nz_strbuf *sb);
 int nz_fd_hide_handle_cmd(char *cmd);
+
+struct nz_inject_req;
+struct nz_p2_read_req;
+int nz_inject_init(void);
+void nz_inject_exit(void);
+int nz_inject_handle_cmd(char *cmd);
+int nz_inject_format_status(struct nz_strbuf *sb);
+int nz_inject_arm(struct nz_inject_req *req);
+int nz_inject_p2_read(const struct nz_p2_read_req *req);
 
 int nz_module_hide_prepare(void);
 void nz_module_hide_exit(void);

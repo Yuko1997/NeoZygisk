@@ -75,4 +75,32 @@ bool write_cmd(uint32_t target, const std::string &cmd) {
     return invoke(req);
 }
 
+bool inject_arm(nz_inject_req &ireq) {
+    nz_ctl_req req{};
+    req.cmd = NZ_CTL_CMD_INJECT_ARM;
+    req.target = NZ_CTL_TARGET_INJECT;
+    req.buf_ptr = reinterpret_cast<uint64_t>(&ireq);
+    req.buf_len = sizeof(ireq);
+    return invoke(req);
+}
+
+bool p2_read(int32_t pid, uint64_t remote_va, void *out_buf, uint32_t len) {
+    if (!out_buf || len == 0) {
+        errno = EINVAL;
+        return false;
+    }
+    nz_p2_read_req preq{};
+    preq.pid = pid;
+    preq.len = len;
+    preq.remote_va = remote_va;
+    preq.out_buf = reinterpret_cast<uint64_t>(out_buf);
+
+    nz_ctl_req req{};
+    req.cmd = NZ_CTL_CMD_P2_READ;
+    req.target = NZ_CTL_TARGET_INJECT;
+    req.buf_ptr = reinterpret_cast<uint64_t>(&preq);
+    req.buf_len = sizeof(preq);
+    return invoke(req);
+}
+
 }  // namespace kernel_ctl

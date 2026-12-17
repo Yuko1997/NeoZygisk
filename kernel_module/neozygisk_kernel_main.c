@@ -28,6 +28,7 @@ static bool nz_path_hide_active;
 static bool nz_mnt_guard_active;
 static bool nz_vma_hide_active;
 static bool nz_fd_hide_active;
+static bool nz_inject_active;
 bool nz_hide_module_enabled;
 
 static nz_kallsyms_fn nz_kallsyms_fn_ptr;
@@ -43,6 +44,7 @@ u32 nz_feature_caps(void) {
     if (READ_ONCE(nz_vma_hide_active)) caps |= NZ_CTL_CAP_VMA_HIDE;
     if (READ_ONCE(nz_fd_hide_active) && nz_fd_hide_is_probe_active())
         caps |= NZ_CTL_CAP_FD_HIDE;
+    if (READ_ONCE(nz_inject_active)) caps |= NZ_CTL_CAP_INJECT;
     return caps;
 }
 
@@ -151,6 +153,18 @@ static int __init nz_kernel_init(void) {
         nz_pr_info("neozygisk_kernel: fd_hide disabled\n");
     }
 
+    if (nz_inject_enabled) {
+        ret = nz_inject_init();
+        if (ret) {
+            nz_pr_warn("neozygisk_kernel: inject unavailable: %d\n", ret);
+        } else {
+            nz_inject_active = true;
+            any = true;
+        }
+    } else {
+        nz_pr_info("neozygisk_kernel: inject disabled\n");
+    }
+
     if (!any) {
         nz_pr_err("neozygisk_kernel: no features enabled "
                   "(lifecycle=%u path_hide=%u mnt_guard=%u vma_hide=%u fd_hide=%u)\n",
@@ -184,11 +198,13 @@ err_rollback:
     nz_ctl_exit();
     /* Unregister tracepoints before tearing down exit-hooked hide workqueues. */
     if (nz_lifecycle_active) nz_lifecycle_exit();
+    if (nz_inject_active) nz_inject_exit();
     if (nz_fd_hide_active) nz_fd_hide_exit();
     if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
 
+    nz_inject_active = false;
     nz_fd_hide_active = false;
     nz_vma_hide_active = false;
     nz_mnt_guard_active = false;
@@ -207,11 +223,13 @@ static void __exit nz_kernel_exit(void) {
     nz_ctl_exit();
     /* Unregister tracepoints before tearing down exit-hooked hide workqueues. */
     if (nz_lifecycle_active) nz_lifecycle_exit();
+    if (nz_inject_active) nz_inject_exit();
     if (nz_fd_hide_active) nz_fd_hide_exit();
     if (nz_vma_hide_active) nz_vma_hide_exit();
     nz_mnt_guard_exit();
     if (nz_path_hide_active) nz_path_hide_exit();
 
+    nz_inject_active = false;
     nz_fd_hide_active = false;
     nz_vma_hide_active = false;
     nz_mnt_guard_active = false;

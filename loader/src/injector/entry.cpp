@@ -1,4 +1,7 @@
 #include <dlfcn.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "daemon.hpp"
 #include "logging.hpp"
@@ -8,11 +11,68 @@
 
 using namespace std;
 
+static void resolve_self_range(void *&addr, size_t &size) {
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<const void *>(&resolve_self_range), &info) ||
+        !info.dli_fbase) {
+        return;
+    }
+    uintptr_t fbase = reinterpret_cast<uintptr_t>(info.dli_fbase);
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+
+    char line[512];
+    unsigned long target_maj = 0, target_min = 0, target_ino = 0;
+    bool found_id = false;
+    uintptr_t min_start = 0, max_end = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        uintptr_t start = 0, end = 0;
+        unsigned long maj = 0, min = 0, ino = 0;
+        if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %*4s %*x %lx:%lx %lu",
+                   &start, &end, &maj, &min, &ino) != 5) {
+            continue;
+        }
+        if (ino != 0 && fbase >= start && fbase < end) {
+            target_maj = maj;
+            target_min = min;
+            target_ino = ino;
+            found_id = true;
+            break;
+        }
+    }
+
+    if (found_id) {
+        rewind(f);
+        while (fgets(line, sizeof(line), f)) {
+            uintptr_t start = 0, end = 0;
+            unsigned long maj = 0, min = 0, ino = 0;
+            if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %*4s %*x %lx:%lx %lu",
+                       &start, &end, &maj, &min, &ino) != 5) {
+                continue;
+            }
+            if (maj == target_maj && min == target_min && ino == target_ino) {
+                if (min_start == 0 || start < min_start) min_start = start;
+                if (end > max_end) max_end = end;
+            }
+        }
+    }
+    fclose(f);
+
+    if (min_start != 0 && max_end > min_start) {
+        addr = reinterpret_cast<void *>(min_start);
+        size = static_cast<size_t>(max_end - min_start);
+    }
+}
+
 /// Returns whether this process came out of the call with hooks installed. The tracer hands
 /// that on to the monitor, which cannot tell it from the outside: the library stays mapped
 /// whatever the daemon answers, and a second injection over it is impossible.
 extern "C" [[gnu::visibility("default")]]
 int entry(void* addr, size_t size, const char* path, TraceMode mode) {
+    if (addr == nullptr || size == 0) {
+        resolve_self_range(addr, size);
+    }
     LOGI("injector loaded in %s mode, version %s", name_of(mode), ZKSU_VERSION);
 
     zygiskd::Init(path);

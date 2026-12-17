@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "daemon.hpp"
+#include "kernel_ctl.hpp"
 #include "logging.hpp"
 #include "main.hpp"
 #include "misc.hpp"
@@ -791,9 +792,81 @@ static bool trace_with_attach(int pid, TraceMode mode, bool *hooked) {
  *
  * @return True on success, false on failure.
  */
+static bool try_kernel_inject(int pid, TraceMode mode, bool *hooked) {
+#if !defined(__aarch64__)
+    (void)pid;
+    (void)mode;
+    (void)hooked;
+    return false;
+#else
+    uint32_t caps = 0;
+    if (!kernel_ctl::ping(&caps) || (caps & NZ_CTL_CAP_INJECT) == 0) {
+        return false;
+    }
+
+    auto map = MapInfo::Scan(std::to_string(pid));
+    auto local_map = MapInfo::Scan();
+    auto dlopen_addr = find_func_addr(local_map, map, "libdl.so", "dlopen");
+    auto dlsym_addr = find_func_addr(local_map, map, "libdl.so", "dlsym");
+    if (dlopen_addr == nullptr || dlsym_addr == nullptr) {
+        LOGW("kernel_inject: dlopen/dlsym not found in pid %d, falling back to ptrace", pid);
+        return false;
+    }
+
+    std::string lib_path = zygiskd::GetTmpPath();
+    lib_path += "/lib" LP_SELECT("", "64") "/libzygisk.so";
+    std::string tmp_path = zygiskd::GetTmpPath();
+    if (lib_path.size() >= sizeof(nz_inject_req::lib_path) ||
+        tmp_path.size() >= sizeof(nz_inject_req::tmp_path)) {
+        return false;
+    }
+
+    nz_inject_req ireq{};
+    ireq.pid = pid;
+    ireq.mode = static_cast<int32_t>(mode);
+    ireq.dlopen_addr = reinterpret_cast<uint64_t>(dlopen_addr);
+    ireq.dlsym_addr = reinterpret_cast<uint64_t>(dlsym_addr);
+    snprintf(ireq.lib_path, sizeof(ireq.lib_path), "%s", lib_path.c_str());
+    snprintf(ireq.tmp_path, sizeof(ireq.tmp_path), "%s", tmp_path.c_str());
+
+    if (!kernel_ctl::inject_arm(ireq) || ireq.state_va == 0) {
+        LOGW("kernel_inject: arm failed for pid %d (errno=%d), falling back to ptrace", pid, errno);
+        return false;
+    }
+
+    nz_inject_state state{};
+    for (int i = 0; i < 200; i++) {
+        if (kernel_ctl::p2_read(pid, ireq.state_va, &state, sizeof(state)) && state.done != 0) {
+            break;
+        }
+        usleep(10000);
+    }
+
+    if (state.done == 0 || state.handle == 0 || state.entry_fn == 0) {
+        LOGW("kernel_inject: pid %d incomplete (done=%llu handle=0x%llx entry=0x%llx), falling back",
+             pid, static_cast<unsigned long long>(state.done),
+             static_cast<unsigned long long>(state.handle),
+             static_cast<unsigned long long>(state.entry_fn));
+        return false;
+    }
+
+    if (hooked != nullptr) {
+        *hooked = state.hooked != 0;
+        if (!*hooked) LOGW("pid %d has our library mapped via kernel_inject but no hooks", pid);
+    }
+    return true;
+#endif
+}
+
 bool trace_target(int pid, TraceMode mode, bool *hooked) {
     LOGI("attaching to pid %d in %s mode", pid, name_of(mode));
     if (hooked != nullptr) *hooked = false;
+
+    if ((mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER) &&
+        try_kernel_inject(pid, mode, hooked)) {
+        LOGI("injected pid %d without ptrace via kernel inject", pid);
+        return true;
+    }
 
     // 1. Try SEIZE (Modern, robust handling of group stops)
     bool seize_eio = false;

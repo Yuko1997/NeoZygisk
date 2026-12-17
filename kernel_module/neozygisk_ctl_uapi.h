@@ -19,6 +19,8 @@ enum nz_ctl_cmd {
     NZ_CTL_CMD_OPEN_LIFECYCLE = 1,
     NZ_CTL_CMD_READ_STATUS    = 2,
     NZ_CTL_CMD_WRITE_CMD      = 3,
+    NZ_CTL_CMD_INJECT_ARM     = 4,
+    NZ_CTL_CMD_P2_READ        = 5,
 };
 
 enum nz_ctl_target {
@@ -27,6 +29,7 @@ enum nz_ctl_target {
     NZ_CTL_TARGET_MNT_GUARD = 2,
     NZ_CTL_TARGET_VMA_HIDE  = 3,
     NZ_CTL_TARGET_FD_HIDE   = 4,
+    NZ_CTL_TARGET_INJECT    = 5,
 };
 
 #define NZ_CTL_CAP_LIFECYCLE (1u << 0)
@@ -34,6 +37,31 @@ enum nz_ctl_target {
 #define NZ_CTL_CAP_MNT_GUARD (1u << 2)
 #define NZ_CTL_CAP_VMA_HIDE  (1u << 3)
 #define NZ_CTL_CAP_FD_HIDE   (1u << 4)
+#define NZ_CTL_CAP_INJECT    (1u << 5)
+
+struct nz_inject_req {
+    int32_t pid;
+    int32_t mode;
+    uint64_t dlopen_addr;
+    uint64_t dlsym_addr;
+    uint64_t state_va;
+    char lib_path[256];
+    char tmp_path[256];
+};
+
+struct nz_inject_state {
+    uint64_t done;
+    uint64_t handle;
+    uint64_t entry_fn;
+    int64_t hooked;
+};
+
+struct nz_p2_read_req {
+    int32_t pid;
+    uint32_t len;
+    uint64_t remote_va;
+    uint64_t out_buf;
+};
 
 struct nz_ctl_req {
     uint64_t magic;

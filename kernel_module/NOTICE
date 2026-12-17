@@ -20,10 +20,10 @@ The NeoZygisk userspace project is distributed under GPL-3.0; see the
 repository root LICENSE file.  The kernel module sources are separate
 works that interface with exported Linux kernel symbols.
 
-The prebuilt module is compiled against Linux 6.6.118 headers and the
-Android 15-6.6 KMI baseline.  Build inputs, hashes, toolchain versions,
+Each prebuilt module is compiled against its target Linux headers and
+Android KMI baseline.  Build inputs, hashes, toolchain versions, and
 supported events are recorded in
-prebuilt/arm64/build-manifest.json.
+prebuilt/arm64/<kmi>/build-manifest.json.
 
 The module does not bundle third-party libraries.  It uses kernel
 facilities provided by the target kernel: kprobes/kretprobes,

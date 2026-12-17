@@ -348,11 +348,18 @@ void AppMonitor::write_abi_status_section(std::string &status_text, const Status
     status_text += daemon_status.daemon_running ? "\t😋 running" : "\t❌ crashed";
 }
 
-static bool write_status_file(const std::string &path, const std::string &text) {
-    auto file = xopen_file(path.c_str(), "w");
+static bool write_status_file_atomic(const std::string &path, const std::string &text) {
+    const std::string temp = path + ".tmp";
+    auto file = xopen_file(temp.c_str(), "w");
     if (!file || fwrite(text.data(), 1, text.size(), file.get()) != text.size() ||
         fclose(file.release()) != 0) {
-        PLOGE("write %s", path.c_str());
+        PLOGE("write %s", temp.c_str());
+        unlink(temp.c_str());
+        return false;
+    }
+    if (std::rename(temp.c_str(), path.c_str()) != 0) {
+        PLOGE("rename %s", path.c_str());
+        unlink(temp.c_str());
         return false;
     }
     return true;
@@ -375,16 +382,9 @@ void AppMonitor::update_status() {
 
     // The WebUI must never parse daemon-provided text as an authoritative key.
     std::string status = common + native + "\n";
-    if (status != last_status_ || !status_content_matches(status_path_.c_str(), status)) {
-        const auto temp = status_path_ + ".tmp";
-        if (!write_status_file(temp, status)) {
-            unlink(temp.c_str());
-        } else if (std::rename(temp.c_str(), status_path_.c_str()) != 0) {
-            PLOGE("rename status");
-            unlink(temp.c_str());
-        } else {
-            last_status_ = std::move(status);
-        }
+    if ((status != last_status_ || !status_content_matches(status_path_.c_str(), status)) &&
+        write_status_file_atomic(status_path_, status)) {
+        last_status_ = std::move(status);
     }
 
     if (daemon_status.supported && !daemon_status.daemon_running &&
@@ -401,7 +401,7 @@ void AppMonitor::update_status() {
     append_block(display, description_);
     display += "\n";
     if ((display != last_display_ || !status_content_matches(prop_path_.c_str(), display)) &&
-        write_status_file(prop_path_, display)) {
+        write_status_file_atomic(prop_path_, display)) {
         last_display_ = std::move(display);
     }
     sync_module_card(daemon_status);
@@ -446,7 +446,7 @@ void AppMonitor::sync_module_card(const Status &daemon_status) {
                 std::string fresh_desc;
                 std::string current_raw;
                 if (meta_ok) {
-                    file_readline(false, orig_file.get(), [&](std::string_view line) -> bool {
+                    meta_ok = file_readline(false, orig_file.get(), [&](std::string_view line) -> bool {
                         current_raw.append(line);
                         if (current_raw.empty() || current_raw.back() != '\n') {
                             current_raw.push_back('\n');
@@ -512,6 +512,16 @@ void AppMonitor::sync_module_card(const Status &daemon_status) {
                                 ok = false;
                             }
                             mod_file.reset();
+                            if (ok) {
+                                struct stat cur_st{};
+                                if (lstat(module_prop_path_.c_str(), &cur_st) != 0 ||
+                                    cur_st.st_ino != fd_st.st_ino ||
+                                    cur_st.st_mtim.tv_sec != fd_st.st_mtim.tv_sec ||
+                                    cur_st.st_mtim.tv_nsec != fd_st.st_mtim.tv_nsec ||
+                                    cur_st.st_size != fd_st.st_size) {
+                                    ok = false;
+                                }
+                            }
                             if (!ok) {
                                 unlink(mod_temp_path.c_str());
                             } else if (std::rename(mod_temp_path.c_str(),

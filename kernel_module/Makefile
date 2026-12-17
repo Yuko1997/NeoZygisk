@@ -1,6 +1,6 @@
 obj-m := neozygisk_kernel.o
 
-neozygisk_kernel-y := neozygisk_kernel_main.o neozygisk_ctl.o \
+neozygisk_kernel-y := neozygisk_kernel_main.o neozygisk_compat.o neozygisk_ctl.o \
                       neozygisk_lifecycle.o neozygisk_path_hide.o \
                       neozygisk_mnt_guard.o neozygisk_vma_hide.o \
                       neozygisk_fd_hide.o neozygisk_module_hide.o

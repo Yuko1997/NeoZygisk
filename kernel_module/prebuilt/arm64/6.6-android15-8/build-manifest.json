@@ -1,0 +1,78 @@
+{
+  "schema_version": 2,
+  "target": "arm64",
+  "android_release": "17",
+  "kernel_release": "6.6.118-android15-8-gredacted-4k",
+  "kernel_revision": "redacted",
+  "build_kernel_release": "6.6.118-android15-8-ge1b346b6b4f4-4k",
+  "source_tree": "linux-6.6.118",
+  "source_revision": "e1b346b6b4f4096eb342ae3684838a942fd6f6c4",
+  "source_revision_short": "e1b346b6b4f4",
+  "module_vermagic": "6.6.118-android15-8-ge1b346b6b4f4-4k SMP preempt mod_unload modversions aarch64",
+  "module_abi_version": "6.6-android15-8",
+  "module_abi_version_kind": "android-kmi",
+  "module_abi_version_source": "kernel_release with sublevel and build suffix removed",
+  "module_version": "0.3",
+  "module_uapi_abi_version": 1,
+  "elf_arch": "aarch64",
+  "elf_type": "ET_REL",
+  "config_sha256": "2D57894E4ECD2910D1E2696669C9D01D04C0D7D7F97B6E76893E2A7A8C7B0143",
+  "config_sha256_source": "Ubuntu build tree linux-6.6.118/.config",
+  "build_config_lines": 7753,
+  "symvers_sha256": "034952D1A18F8458FB6D2764982CB77CE78319DEBBFC2AECFC7287917E78FCDF",
+  "symvers_lines": 16706,
+  "symvers_source": "Ubuntu ~/linux-6.6.118/Module.symvers",
+  "symvers_matches_stock": false,
+  "toolchain": "Ubuntu clang 18.1.8 (++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144), LLD 18.1.8, LLVM 18.1.8",
+  "ko_size": 270376,
+  "ko_sha256": "313012E92AD7799356CA5CF828D214130FAA6F3F4FC919E438413D3F1A71BC38",
+  "module_layout_crc": "0x4E276F37",
+  "hook_forms": [
+    "b4",
+    "ldr16"
+  ],
+  "supported_events": [
+    "tracepoint:sched:sched_process_fork",
+    "tracepoint:sched:sched_process_exec",
+    "tracepoint:sched:sched_process_exit",
+    "tracepoint:sched:sched_process_free",
+    "kprobe:__arm64_sys_prctl",
+    "kretprobe:vfs_getattr",
+    "kretprobe:inode_permission",
+    "kretprobe:__arm64_sys_newfstatat",
+    "kretprobe:__arm64_sys_statx",
+    "kprobe:security_task_fix_setuid",
+    "kretprobe:show_map_vma",
+    "kretprobe:show_smap",
+    "kretprobe:proc_fd_link"
+  ],
+  "supported_events_optional": [
+    "tracepoint:sched:sched_process_exit",
+    "tracepoint:sched:sched_process_free",
+    "kretprobe:inode_permission",
+    "kprobe:security_task_fix_setuid",
+    "kretprobe:show_map_vma",
+    "kretprobe:show_smap",
+    "kretprobe:proc_fd_link"
+  ],
+  "notice": "NOTICE",
+  "notice_sha256": "2F1C90E9783EFDFFCBB1EAF0044C94F67654903BCC8199E692A075EF24D8227C",
+  "compatibility": {
+    "status": "BUILD_ONLY",
+    "loaded_on_device": false,
+    "verified_on_device_at": null,
+    "note": "Built with NZ_STEALTH=1 and llvm-strip-18 --strip-debug against Ubuntu ~/linux-6.6.118. Pending on-device cold-boot verification."
+  },
+  "build_environment": {
+    "host": "vmware@192.168.7.160",
+    "os": "Ubuntu 22.04.5 LTS",
+    "kdir": "/home/vmware/linux-6.6.118",
+    "build_dir": "/home/vmware/nz-kbuild-neko-66/kernel_module"
+  },
+  "modules": {
+    "neozygisk_kernel.ko": {
+      "size": 270376,
+      "sha256": "313012E92AD7799356CA5CF828D214130FAA6F3F4FC919E438413D3F1A71BC38"
+    }
+  }
+}

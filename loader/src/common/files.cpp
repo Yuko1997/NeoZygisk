@@ -5,7 +5,7 @@
 
 using namespace std::string_view_literals;
 
-void file_readline(bool trim, FILE *fp, const std::function<bool(std::string_view)> &fn) {
+bool file_readline(bool trim, FILE *fp, const std::function<bool(std::string_view)> &fn) {
     size_t len = 1024;
     char *buf = (char *) malloc(len);
     char *start;
@@ -19,17 +19,20 @@ void file_readline(bool trim, FILE *fp, const std::function<bool(std::string_vie
         }
         if (!fn(start)) break;
     }
-    if (ferror(fp)) {
+    const bool ok = ferror(fp) == 0;
+    if (!ok) {
         PLOGE("file_readline: getline failed");
     }
     free(buf);
+    return ok;
 }
 
-void file_readline(bool trim, const char *file, const std::function<bool(std::string_view)> &fn) {
-    if (auto fp = open_file(file, "re")) file_readline(trim, fp.get(), fn);
+bool file_readline(bool trim, const char *file, const std::function<bool(std::string_view)> &fn) {
+    if (auto fp = open_file(file, "re")) return file_readline(trim, fp.get(), fn);
+    return false;
 }
-void file_readline(const char *file, const std::function<bool(std::string_view)> &fn) {
-    file_readline(false, file, fn);
+bool file_readline(const char *file, const std::function<bool(std::string_view)> &fn) {
+    return file_readline(false, file, fn);
 }
 
 sDIR make_dir(DIR *dp) {

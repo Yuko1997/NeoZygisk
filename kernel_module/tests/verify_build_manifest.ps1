@@ -1,5 +1,5 @@
 param(
-  [string]$ManifestPath = (Join-Path $PSScriptRoot "..\prebuilt\arm64\build-manifest.json")
+  [string]$ManifestPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,9 +73,9 @@ function Get-ModuleLayoutCrc([byte[]]$Bytes) {
   Fail "__versions section is missing"
 }
 
-$manifestPath = (Resolve-Path -LiteralPath $ManifestPath).Path
+function Verify-SingleManifest([string]$TargetManifestPath) {
+$manifestPath = (Resolve-Path -LiteralPath $TargetManifestPath).Path
 $manifestDir = Split-Path -Parent $manifestPath
-$moduleDir = Split-Path -Parent (Split-Path -Parent $manifestDir)
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 
 $required = @(
@@ -159,7 +159,7 @@ if (Test-Path -LiteralPath $koPath -PathType Leaf) {
 
 Assert-Hash (Join-Path $manifestDir $manifest.notice) $manifest.notice_sha256 "packaged NOTICE"
 
-$sourceNotice = Join-Path $moduleDir "NOTICE"
+$sourceNotice = Join-Path (Split-Path -Parent $PSScriptRoot) "NOTICE"
 if (-not (Test-Path -LiteralPath $sourceNotice -PathType Leaf)) {
   Fail "kernel_module/NOTICE is missing"
 }
@@ -174,6 +174,20 @@ if ($koSize) {
   Write-Host "  module=$koName (artifact absent)"
 }
 Write-Host "  kernel=$($manifest.kernel_release) abi=$($manifest.module_abi_version)"
-if ($manifest.module_layout_crc) {
-  Write-Host "  module_layout_crc=$($manifest.module_layout_crc)"
+  if ($manifest.module_layout_crc) {
+    Write-Host "  module_layout_crc=$($manifest.module_layout_crc)"
+  }
+}
+
+if ($ManifestPath) {
+  Verify-SingleManifest $ManifestPath
+} else {
+  $manifests = Get-ChildItem -Path (Join-Path $PSScriptRoot "..\prebuilt\arm64") -Recurse -Filter "build-manifest.json" |
+    Sort-Object FullName
+  if (-not $manifests) {
+    Fail "No build-manifest.json found under kernel_module/prebuilt/arm64"
+  }
+  foreach ($m in $manifests) {
+    Verify-SingleManifest $m.FullName
+  }
 }

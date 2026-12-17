@@ -5,9 +5,9 @@
 #include <functional>
 #include <string>
 
-void file_readline(bool trim, FILE *fp, const std::function<bool(std::string_view)> &fn);
-void file_readline(bool trim, const char *file, const std::function<bool(std::string_view)> &fn);
-void file_readline(const char *file, const std::function<bool(std::string_view)> &fn);
+bool file_readline(bool trim, FILE *fp, const std::function<bool(std::string_view)> &fn);
+bool file_readline(bool trim, const char *file, const std::function<bool(std::string_view)> &fn);
+bool file_readline(const char *file, const std::function<bool(std::string_view)> &fn);
 
 using sFILE = std::unique_ptr<FILE, decltype(&fclose)>;
 using sDIR = std::unique_ptr<DIR, decltype(&closedir)>;

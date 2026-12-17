@@ -3,7 +3,8 @@
  * Stealth control channel for neozygisk_kernel.ko.
  *
  * Replaces proc/soc_info entries with a root-only prctl(NZ_CTL_PRCTL_OPTION, ...)
- * kprobe on security_task_prctl() + TWA_RESUME task_work, plus anon_inode_getfd()
+ * kprobe on the arm64 prctl syscall wrapper (or security_task_prctl() on x86_64)
+ * + TWA_RESUME task_work, plus anon_inode_getfd()
  * for epoll-capable lifecycle event streaming.  No procfs, sysfs, devfs, or
  * netlink family entries are created.
  */
@@ -191,6 +192,9 @@ out_free:
 static int nz_ctl_prctl_pre(struct kprobe *p, struct pt_regs *regs) {
     int option;
     unsigned long arg2, arg3;
+#if defined(__aarch64__)
+    struct pt_regs *syscall_regs;
+#endif
     struct nz_ctl_work *tw;
 
     (void) p;
@@ -198,9 +202,11 @@ static int nz_ctl_prctl_pre(struct kprobe *p, struct pt_regs *regs) {
     if (READ_ONCE(nz_ctl_stopping)) return 0;
 
 #if defined(__aarch64__)
-    option = (int) regs->regs[0];
-    arg2 = (unsigned long) regs->regs[1];
-    arg3 = (unsigned long) regs->regs[2];
+    syscall_regs = (struct pt_regs *) regs->regs[0];
+    if (!syscall_regs) return 0;
+    option = (int) syscall_regs->regs[0];
+    arg2 = (unsigned long) syscall_regs->regs[1];
+    arg3 = (unsigned long) syscall_regs->regs[2];
 #elif defined(__x86_64__)
     option = (int) regs->di;
     arg2 = (unsigned long) regs->si;
@@ -237,7 +243,11 @@ static int nz_ctl_prctl_pre(struct kprobe *p, struct pt_regs *regs) {
 }
 
 static struct kprobe nz_ctl_prctl_probe = {
+#if defined(__aarch64__)
+    .symbol_name = "__arm64_sys_prctl",
+#else
     .symbol_name = "security_task_prctl",
+#endif
     .pre_handler = nz_ctl_prctl_pre,
 };
 

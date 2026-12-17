@@ -9,10 +9,14 @@
 #include <time.h>
 #include <unistd.h>
 
+struct path_sample {
+    long long duration_ns;
+    size_t bytes;
+};
+
 struct path_stat {
     const char *path;
-    long long *samples;
-    size_t bytes;
+    struct path_sample *samples;
 };
 
 static long long now_ns(void) {
@@ -95,7 +99,7 @@ int main(int argc, char **argv) {
     };
     const size_t path_count = sizeof(paths) / sizeof(paths[0]);
     for (size_t i = 0; i < path_count; ++i) {
-        paths[i].samples = calloc((size_t)iterations, sizeof(long long));
+        paths[i].samples = calloc((size_t)iterations, sizeof(*paths[i].samples));
         if (!paths[i].samples) {
             fprintf(stderr, "out of memory\n");
             return 4;
@@ -104,7 +108,8 @@ int main(int argc, char **argv) {
 
     for (size_t i = 0; i < path_count; ++i) {
         for (int warmup = 0; warmup < 50; ++warmup) {
-            if (read_path(paths[i].path, &paths[i].bytes) != 0) {
+            size_t warmup_bytes = 0;
+            if (read_path(paths[i].path, &warmup_bytes) != 0) {
                 fprintf(stderr, "warmup failed for %s: %s\n", paths[i].path, strerror(errno));
                 return 5;
             }
@@ -123,14 +128,18 @@ int main(int argc, char **argv) {
             if (end < 0) {
                 return 6;
             }
-            paths[i].samples[iteration] = end - start;
-            paths[i].bytes = bytes;
+            paths[i].samples[iteration].duration_ns = end - start;
+            paths[i].samples[iteration].bytes = bytes;
         }
     }
 
     for (size_t i = 0; i < path_count; ++i) {
         for (int iteration = 0; iteration < iterations; ++iteration) {
-            printf("%s,%d,%lld,%zu\n", paths[i].path, iteration + 1, paths[i].samples[iteration], paths[i].bytes);
+            printf("%s,%d,%lld,%zu\n",
+                   paths[i].path,
+                   iteration + 1,
+                   paths[i].samples[iteration].duration_ns,
+                   paths[i].samples[iteration].bytes);
         }
         free(paths[i].samples);
     }

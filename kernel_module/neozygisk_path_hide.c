@@ -102,6 +102,10 @@ static atomic_t nz_auto_refresh_queued = ATOMIC_INIT(0);
 static bool nz_path_hide_active;
 static bool nz_stat_probe_active;
 static bool nz_perm_probe_active;
+#if defined(__aarch64__)
+static bool nz_fstatat_probe_active;
+static bool nz_statx_probe_active;
+#endif
 static bool nz_path_probe_stats;
 static DEFINE_MUTEX(nz_path_probe_lock);
 static atomic64_t nz_path_probe_calls = ATOMIC64_INIT(0);
@@ -136,6 +140,8 @@ static atomic_t nz_last_errno = ATOMIC_INIT(0);
 
 struct nz_hide_instance {
     bool hide;
+    void __user *user_buf;
+    size_t user_buf_size;
 };
 
 static bool nz_uid_hidden(uid_t uid) {
@@ -162,7 +168,7 @@ static int nz_resolve_target(void) {
     new_target = kzalloc(sizeof(*new_target), GFP_KERNEL);
     if (!new_target) return -ENOMEM;
 
-    ret = kern_path(nz_target_path, LOOKUP_FOLLOW, new_target);
+    ret = nz_compat_kern_path(nz_target_path, LOOKUP_FOLLOW, new_target);
     if (ret) {
         kfree(new_target);
         atomic64_inc(&nz_refresh_failures);
@@ -171,7 +177,7 @@ static int nz_resolve_target(void) {
     }
 
     if (!new_target->dentry || !d_inode(new_target->dentry)) {
-        path_put(new_target);
+        nz_compat_path_put(new_target);
         kfree(new_target);
         atomic64_inc(&nz_refresh_failures);
         atomic_set(&nz_last_errno, ENOENT);
@@ -190,7 +196,7 @@ static int nz_resolve_target(void) {
      */
     synchronize_rcu();
     if (old_target) {
-        path_put(old_target);
+        nz_compat_path_put(old_target);
         kfree(old_target);
     }
 
@@ -245,9 +251,13 @@ static bool nz_inode_matches_path(const struct path *target,
     const struct dentry *parent;
     const struct inode *target_inode;
 
-    if (!target || !target->dentry) return false;
+    if (!target || !target->dentry || !inode) return false;
     target_inode = d_inode(target->dentry);
+    if (!target_inode) return false;
     if (target_inode == inode) return true;
+    if (target_inode->i_sb == inode->i_sb &&
+        target_inode->i_ino == inode->i_ino)
+        return true;
     if (!dentry) return false;
     parent = READ_ONCE(dentry->d_parent);
     return parent && parent != dentry && d_inode(parent) == target_inode;
@@ -266,7 +276,7 @@ static void nz_extra_free_work_fn(struct work_struct *work) {
 
     list_for_each_entry_safe(entry, tmp, &local, free_list) {
         list_del(&entry->free_list);
-        if (entry->resolved) path_put(&entry->path);
+        if (entry->resolved) nz_compat_path_put(&entry->path);
         kfree(entry);
     }
 }
@@ -300,9 +310,9 @@ static int nz_add_extra_path(const char *raw) {
     while (len > 1 && entry->path_str[len - 1] == '/')
         entry->path_str[--len] = '\0';
 
-    ret = kern_path(entry->path_str, LOOKUP_FOLLOW, &entry->path);
+    ret = nz_compat_kern_path(entry->path_str, LOOKUP_FOLLOW, &entry->path);
     if (ret || !entry->path.dentry || !d_inode(entry->path.dentry)) {
-        if (!ret) path_put(&entry->path);
+        if (!ret) nz_compat_path_put(&entry->path);
         kfree(entry);
         return ret ? ret : -ENOENT;
     }
@@ -312,14 +322,14 @@ static int nz_add_extra_path(const char *raw) {
     list_for_each_entry(cur, &nz_extra_paths, list) {
         if (!strcmp(cur->path_str, entry->path_str)) {
             mutex_unlock(&nz_target_lock);
-            path_put(&entry->path);
+            nz_compat_path_put(&entry->path);
             kfree(entry);
             return 0;
         }
     }
     if (atomic_read(&nz_extra_count) >= NZ_HIDE_MAX_EXTRA_PATHS) {
         mutex_unlock(&nz_target_lock);
-        path_put(&entry->path);
+        nz_compat_path_put(&entry->path);
         kfree(entry);
         return -ENOSPC;
     }
@@ -574,6 +584,139 @@ static struct kretprobe nz_perm_probe = {
     .kp.symbol_name = "inode_permission",
 };
 
+#if defined(__aarch64__)
+static void nz_normalize_abs_path(char *path) {
+    char *dst = path;
+    char *src = path;
+
+    if (!path || path[0] != '/') return;
+    while (*src) {
+        if (src[0] == '/') {
+            *dst++ = '/';
+            while (*src == '/') src++;
+            if (src[0] == '.' && (src[1] == '/' || src[1] == '\0')) {
+                src++;
+                while (*src == '/') src++;
+            }
+            continue;
+        }
+        *dst++ = *src++;
+    }
+    *dst = '\0';
+    while (dst > path + 1 && dst[-1] == '/') *--dst = '\0';
+}
+
+static bool nz_hidden_path_matches(const char *path, const char *hidden_path) {
+    size_t len = strlen(hidden_path);
+
+    if (!len) return false;
+    return !strncmp(path, hidden_path, len) &&
+           (path[len] == '\0' || path[len] == '/');
+}
+
+static bool nz_syscall_path_hidden(const struct pt_regs *syscall_regs) {
+    const void __user *filename;
+    struct nz_extra_path *extra;
+    char path[NZ_HIDE_PATH_LEN];
+    long copied;
+    bool stats = READ_ONCE(nz_path_probe_stats);
+    bool matched = false;
+
+    if (!READ_ONCE(nz_path_hide_enabled) || !syscall_regs) return false;
+    if (stats) atomic64_inc(&nz_path_probe_calls);
+    if (!nz_uid_hidden(current_fsuid().val)) return false;
+
+    filename = (const void __user *) syscall_regs->regs[1];
+    if (!filename) return false;
+    copied = nz_compat_strncpy_from_user_nofault(path, filename, sizeof(path));
+    if (copied <= 0 || copied >= sizeof(path)) return false;
+
+    nz_normalize_abs_path(path);
+
+    rcu_read_lock();
+    if (nz_hidden_path_matches(path, nz_target_path)) matched = true;
+    if (!matched && atomic_read(&nz_extra_count) > 0) {
+        list_for_each_entry_rcu(extra, &nz_extra_paths, list) {
+            if (nz_hidden_path_matches(path, extra->path_str)) {
+                matched = true;
+                break;
+            }
+        }
+    }
+    rcu_read_unlock();
+
+    if (matched && stats) {
+        atomic64_inc(&nz_path_probe_matches);
+        atomic_set(&nz_path_last_pid, current->tgid);
+    }
+    return matched;
+}
+
+static int nz_fstatat_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct nz_hide_instance *instance = (struct nz_hide_instance *) ri->data;
+    const struct pt_regs *syscall_regs = (const struct pt_regs *) regs->regs[0];
+
+    instance->hide = nz_syscall_path_hidden(syscall_regs);
+    if (!instance->hide) return 1;
+    instance->user_buf = (void __user *) syscall_regs->regs[2];
+    instance->user_buf_size = sizeof(struct stat);
+    return 0;
+}
+
+static int nz_statx_entry(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct nz_hide_instance *instance = (struct nz_hide_instance *) ri->data;
+    const struct pt_regs *syscall_regs = (const struct pt_regs *) regs->regs[0];
+
+    instance->hide = nz_syscall_path_hidden(syscall_regs);
+    if (!instance->hide) return 1;
+    instance->user_buf = (void __user *) syscall_regs->regs[4];
+    instance->user_buf_size = sizeof(struct statx);
+    return 0;
+}
+
+static int nz_syscall_hide_return(struct kretprobe_instance *ri,
+                                  struct pt_regs *regs) {
+    struct nz_hide_instance *instance = (struct nz_hide_instance *) ri->data;
+    int ret;
+
+    if (!instance->hide) return 0;
+    ret = (int) regs_return_value(regs);
+    if (!nz_should_rewrite_errno(ret)) {
+        atomic64_inc(&nz_errors);
+        atomic_set(&nz_last_errno, ret < 0 ? -ret : ret);
+        return 0;
+    }
+    if (ret == 0 && instance->user_buf && instance->user_buf_size) {
+        int clear_ret = nz_compat_clear_user_nofault(instance->user_buf,
+                                                     instance->user_buf_size);
+        if (clear_ret) {
+            atomic64_inc(&nz_errors);
+            atomic_set(&nz_last_errno,
+                       clear_ret < 0 ? -clear_ret : clear_ret);
+        }
+    }
+    regs_set_return_value(regs, (unsigned long) -ENOENT);
+    atomic64_inc(&nz_hidden);
+    return 0;
+}
+
+static struct kretprobe nz_fstatat_probe = {
+    .entry_handler = nz_fstatat_entry,
+    .handler = nz_syscall_hide_return,
+    .data_size = sizeof(struct nz_hide_instance),
+    .maxactive = NZ_HIDE_MAXACTIVE,
+    .kp.symbol_name = "__arm64_sys_newfstatat",
+};
+
+static struct kretprobe nz_statx_probe = {
+    .entry_handler = nz_statx_entry,
+    .handler = nz_syscall_hide_return,
+    .data_size = sizeof(struct nz_hide_instance),
+    .maxactive = NZ_HIDE_MAXACTIVE,
+    .kp.symbol_name = "__arm64_sys_statx",
+};
+#endif
+
 int nz_path_hide_format_status(struct nz_strbuf *sb) {
     struct path *target;
     bool resolved;
@@ -592,6 +735,10 @@ int nz_path_hide_format_status(struct nz_strbuf *sb) {
     nz_sb_printf(sb, "resolved=%u\n", resolved ? 1 : 0);
     nz_sb_printf(sb, "probe_active=%u\n", nz_stat_probe_active ? 1 : 0);
     nz_sb_printf(sb, "perm_active=%u\n", nz_perm_probe_active ? 1 : 0);
+#if defined(__aarch64__)
+    nz_sb_printf(sb, "fstatat_active=%u\n", nz_fstatat_probe_active ? 1 : 0);
+    nz_sb_printf(sb, "statx_active=%u\n", nz_statx_probe_active ? 1 : 0);
+#endif
     nz_sb_printf(sb, "probe_stats=%u\n", READ_ONCE(nz_path_probe_stats) ? 1 : 0);
     nz_sb_printf(sb, "probe_calls=%llu\n", atomic64_read(&nz_path_probe_calls));
     nz_sb_printf(sb, "probe_matches=%llu\n", atomic64_read(&nz_path_probe_matches));
@@ -648,10 +795,46 @@ static int nz_path_register_probes_locked(void) {
             nz_perm_probe_active = true;
         }
     }
+#if defined(__aarch64__)
+    if (!nz_fstatat_probe_active) {
+        nz_fstatat_probe.kp.addr = NULL;
+        nz_fstatat_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_fstatat_probe);
+        if (ret) {
+            nz_fstatat_probe_active = false;
+            nz_pr_warn("neozygisk_path_hide: newfstatat kretprobe unavailable: %d\n",
+                       ret);
+        } else {
+            nz_fstatat_probe_active = true;
+        }
+    }
+    if (!nz_statx_probe_active) {
+        nz_statx_probe.kp.addr = NULL;
+        nz_statx_probe.kp.flags = 0;
+        ret = register_kretprobe(&nz_statx_probe);
+        if (ret) {
+            nz_statx_probe_active = false;
+            nz_pr_warn("neozygisk_path_hide: statx kretprobe unavailable: %d\n",
+                       ret);
+        } else {
+            nz_statx_probe_active = true;
+        }
+    }
+#endif
     return 0;
 }
 
 static void nz_path_unregister_probes_locked(void) {
+#if defined(__aarch64__)
+    if (nz_statx_probe_active) {
+        unregister_kretprobe(&nz_statx_probe);
+        nz_statx_probe_active = false;
+    }
+    if (nz_fstatat_probe_active) {
+        unregister_kretprobe(&nz_fstatat_probe);
+        nz_fstatat_probe_active = false;
+    }
+#endif
     if (nz_perm_probe_active) {
         unregister_kretprobe(&nz_perm_probe);
         nz_perm_probe_active = false;
@@ -729,6 +912,9 @@ int nz_path_hide_init(void) {
 
     if (nz_path_hide_active) return 0;
 
+    ret = nz_compat_path_init();
+    if (ret) return ret;
+
     len = strlen(nz_target_path);
     while (len > 1 && nz_target_path[len - 1] == '/')
         nz_target_path[--len] = '\0';
@@ -781,7 +967,7 @@ void nz_path_hide_exit(void) {
 
     synchronize_rcu();
     if (target) {
-        path_put(target);
+        nz_compat_path_put(target);
         kfree(target);
     }
 

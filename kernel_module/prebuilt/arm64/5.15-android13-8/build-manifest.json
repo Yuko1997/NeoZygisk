@@ -1,0 +1,79 @@
+{
+  "schema_version": 2,
+  "target": "arm64",
+  "android_release": "16",
+  "kernel_release": "5.15.180-android13-8-o-01174-ga62350fe1af1",
+  "kernel_revision": "a62350fe1af1",
+  "build_kernel_release": "5.15.180-android13-8-o-01174-ga62350fe1af1",
+  "source_tree": "linux-5.15",
+  "source_revision": "8034ec1338e856382c12f0562a020c63cf780eab",
+  "source_revision_short": "8034ec1338e8",
+  "module_vermagic": "5.15.180-android13-8-o-01174-ga62350fe1af1 SMP preempt mod_unload modversions aarch64",
+  "module_abi_version": "5.15-android13-8",
+  "module_abi_version_kind": "android-kmi",
+  "module_abi_version_source": "kernel_release with sublevel and build suffix removed",
+  "module_version": "0.3",
+  "module_uapi_abi_version": 1,
+  "elf_arch": "aarch64",
+  "elf_type": "ET_REL",
+  "config_sha256": "3B658834769B3751736313E5FDB6AD0394879DAFFBFE80B86AE027CCC8497DA0",
+  "config_sha256_source": "Ubuntu build tree linux-5.15/.config",
+  "build_config_lines": 6961,
+  "symvers_sha256": "1B24006AA7A91FA208F9E78DFE1567546CB61F51629B66A5BC32A005E66735DF",
+  "symvers_lines": 4025,
+  "symvers_source": "Ubuntu ~/linux-5.15/Module.symvers",
+  "symvers_matches_stock": false,
+  "toolchain": "Ubuntu clang 18.1.8 (++20240731024944+3b5b5c1ec4a3-1~exp1~20240731145000.144), LLD 18.1.8, LLVM 18.1.8",
+  "ko_size": 378088,
+  "ko_sha256": "15198EB8FEA0F243E5A465445315285D47D2DC9C9C91057D52AC89FB0BBCB87C",
+  "module_layout_crc": "0x0222DD63",
+  "hook_forms": [
+    "b4",
+    "ldr16"
+  ],
+  "supported_events": [
+    "tracepoint:sched:sched_process_fork",
+    "tracepoint:sched:sched_process_exec",
+    "tracepoint:sched:sched_process_exit",
+    "tracepoint:sched:sched_process_free",
+    "kprobe:__arm64_sys_prctl",
+    "kretprobe:vfs_getattr",
+    "kretprobe:inode_permission",
+    "kretprobe:__arm64_sys_newfstatat",
+    "kretprobe:__arm64_sys_statx",
+    "kprobe:security_task_fix_setuid",
+    "kretprobe:show_map_vma",
+    "kretprobe:show_smap",
+    "kretprobe:proc_fd_link"
+  ],
+  "supported_events_optional": [
+    "tracepoint:sched:sched_process_exit",
+    "tracepoint:sched:sched_process_free",
+    "kretprobe:inode_permission",
+    "kprobe:security_task_fix_setuid",
+    "kretprobe:show_map_vma",
+    "kretprobe:show_smap",
+    "kretprobe:proc_fd_link"
+  ],
+  "notice": "NOTICE",
+  "notice_sha256": "2F1C90E9783EFDFFCBB1EAF0044C94F67654903BCC8199E692A075EF24D8227C",
+  "compatibility": {
+    "status": "BUILD_ONLY",
+    "loaded_on_device": false,
+    "verified_on_device_at": null,
+    "device_poc": "Previous build (85017ff4) passed cold-boot + path_hide=1 edge-case + 3-round concurrent rmmod stress on OnePlus CPH2449 / 5.15.180-android13-8-o-01174-ga62350fe1af1.",
+    "note": "Rebuilt after tracepoint SRCU/RCU order fix, target_inode null guard, and mandatory copy_to_user_nofault check."
+  },
+  "build_environment": {
+    "host": "vmware@192.168.7.160",
+    "os": "Ubuntu 22.04.5 LTS",
+    "kdir": "/home/vmware/linux-5.15",
+    "build_dir": "/home/vmware/nz-kbuild-neko-515/kernel_module"
+  },
+  "modules": {
+    "neozygisk_kernel.ko": {
+      "size": 378088,
+      "sha256": "15198EB8FEA0F243E5A465445315285D47D2DC9C9C91057D52AC89FB0BBCB87C"
+    }
+  }
+}

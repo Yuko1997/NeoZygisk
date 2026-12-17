@@ -134,7 +134,7 @@ static void nz_vma_free_work_fn(struct work_struct *work) {
 
     list_for_each_entry_safe(rule, tmp, &local, free_list) {
         list_del(&rule->free_list);
-        if (rule->mm) mmdrop(rule->mm);
+        if (rule->mm) nz_compat_mmdrop(rule->mm);
         kfree(rule);
     }
 }
@@ -478,7 +478,7 @@ static int nz_vma_add_rule(pid_t tgid, unsigned long start, unsigned long end,
 
     rule = kzalloc(sizeof(*rule), GFP_KERNEL);
     if (!rule) {
-        mmdrop(mm);
+        nz_compat_mmdrop(mm);
         return -ENOMEM;
     }
 
@@ -506,7 +506,7 @@ static int nz_vma_add_rule(pid_t tgid, unsigned long start, unsigned long end,
 
     if (atomic_read(&nz_vma_rule_count) >= NZ_VMA_MAX_RULES) {
         spin_unlock_irqrestore(&nz_vma_lock, flags);
-        mmdrop(mm);
+        nz_compat_mmdrop(mm);
         kfree(rule);
         return -ENOSPC;
     }
@@ -730,6 +730,9 @@ int nz_vma_hide_init(void) {
     int ret;
 
     if (nz_vma_active) return 0;
+
+    ret = nz_compat_vma_init();
+    if (ret) return ret;
 
     hash_init(nz_vma_ht);
     INIT_WORK(&nz_vma_free_work, nz_vma_free_work_fn);

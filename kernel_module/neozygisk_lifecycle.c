@@ -208,8 +208,8 @@ static void nz_emit(u16 type, struct task_struct *task,
         rcu_read_lock();
         cred = __task_cred(task);
         if (cred) {
-            event.uid = from_kuid_munged(&init_user_ns, cred->uid);
-            event.gid = from_kgid_munged(&init_user_ns, cred->gid);
+            event.uid = __kuid_val(cred->uid);
+            event.gid = __kgid_val(cred->gid);
         }
         rcu_read_unlock();
     }
@@ -299,25 +299,13 @@ static void nz_on_exit_probe(void *data, struct task_struct *task) {
     nz_on_exit(data, task);
 }
 
-struct nz_tp_lookup {
-    const char *name;
-    struct tracepoint *tp;
-};
-
-static void nz_tp_find(struct tracepoint *tp, void *priv) {
-    struct nz_tp_lookup *lookup = priv;
-
-    if (!lookup->tp && tp->name && !strcmp(tp->name, lookup->name))
-        lookup->tp = tp;
-}
-
 static struct tracepoint *nz_lookup_tracepoint(const char *name) {
-    struct nz_tp_lookup lookup = {
-        .name = name,
-    };
+    char symbol[128];
+    int len;
 
-    for_each_kernel_tracepoint(nz_tp_find, &lookup);
-    return lookup.tp;
+    len = scnprintf(symbol, sizeof(symbol), "__tracepoint_%s", name);
+    if (len <= 0 || len >= sizeof(symbol)) return NULL;
+    return (struct tracepoint *) nz_kallsyms_lookup(symbol);
 }
 
 static int nz_register(struct tracepoint **slot, const char *name, void *probe) {
@@ -511,8 +499,8 @@ int nz_lifecycle_open_fd(void) {
 
     if (!READ_ONCE(nz_lifecycle_active)) return -ENODEV;
     if (!nz_module_get()) return -ENODEV;
-    fd = anon_inode_getfd("[eventpoll]", &nz_event_fops, NULL,
-                          O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    fd = nz_compat_anon_inode_getfd("[eventpoll]", &nz_event_fops, NULL,
+                                    O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) nz_module_put();
     return fd;
 }
@@ -563,6 +551,9 @@ int nz_lifecycle_init(void) {
 
     if (nz_lifecycle_active) return 0;
 
+    ret = nz_compat_lifecycle_init();
+    if (ret) return ret;
+
     nz_ring = kvcalloc(NZ_LIFE_MAX_EVENTS, sizeof(*nz_ring), GFP_KERNEL);
     if (!nz_ring) return -ENOMEM;
 
@@ -599,7 +590,7 @@ int nz_lifecycle_init(void) {
 
 err_fork:
     nz_unregister(&nz_fork_tp, nz_on_fork_probe);
-    tracepoint_synchronize_unregister();
+    nz_compat_tracepoint_synchronize_unregister();
 err_ring:
     kvfree(nz_ring);
     nz_ring = NULL;
@@ -615,7 +606,7 @@ void nz_lifecycle_exit(void) {
     nz_unregister(&nz_exit_tp, nz_on_exit_probe);
     nz_unregister(&nz_exec_tp, nz_on_exec_probe);
     nz_unregister(&nz_fork_tp, nz_on_fork_probe);
-    tracepoint_synchronize_unregister();
+    nz_compat_tracepoint_synchronize_unregister();
 
     spin_lock_irqsave(&nz_ring_lock, flags);
     ring = nz_ring;

@@ -179,13 +179,27 @@ elif [ "$ARCH" = "arm64" ]; then
   mv "$MODPATH/bin/libzygisk_ptrace.so" "$MODPATH/bin/zygisk-ptrace64"
 fi
 
-if [ "$ARCH" = "arm64" ] &&
-  unzip -l "$ZIPFILE" 'kernel/arm64/neozygisk_kernel.ko' 2>/dev/null |
-  grep -q 'neozygisk_kernel.ko'; then
-  ui_print "- Extracting arm64 kernel module"
-  mkdir -p "$MODPATH/kernel"
-  rm -f "$MODPATH/kernel/neozygisk_lifecycle.ko" "$MODPATH/kernel/neozygisk_path_hide.ko"
-  extract "$ZIPFILE" 'kernel/arm64/neozygisk_kernel.ko' "$MODPATH/kernel" true
+if [ "$ARCH" = "arm64" ]; then
+  case "$(uname -r)" in
+    5.15.*-android13-8*) kernel_kmi=5.15-android13-8 ;;
+    6.6.*-android15-8*) kernel_kmi=6.6-android15-8 ;;
+    *) kernel_kmi= ;;
+  esac
+fi
+
+if [ "$ARCH" = "arm64" ] && [ -n "$kernel_kmi" ]; then
+  kernel_zip_path="kernel/arm64/$kernel_kmi/neozygisk_kernel.ko"
+  if unzip -l "$ZIPFILE" "$kernel_zip_path" 2>/dev/null |
+    grep -q 'neozygisk_kernel.ko'; then
+    ui_print "- Extracting arm64 kernel module ($kernel_kmi)"
+    mkdir -p "$MODPATH/kernel"
+    rm -f "$MODPATH/kernel/neozygisk_lifecycle.ko" "$MODPATH/kernel/neozygisk_path_hide.ko"
+    extract "$ZIPFILE" "$kernel_zip_path" "$MODPATH/kernel" true
+  else
+    ui_print "! No kernel module packaged for $(uname -r)"
+  fi
+elif [ "$ARCH" = "arm64" ]; then
+  ui_print "! Unsupported kernel KMI: $(uname -r)"
 fi
 
 ui_print "- Setting permissions"

@@ -65,8 +65,8 @@ make -C ~/linux-6.6.118 M=$(pwd) ARCH=arm64 \
 发布产物目录还包含构建清单和许可证声明（`.ko` 由本地构建产生，不提交到仓库）：
 
 ```text
-prebuilt/arm64/build-manifest.json
-prebuilt/arm64/NOTICE
+prebuilt/arm64/5.15-android13-8/{build-manifest.json,NOTICE,neozygisk_kernel.ko}
+prebuilt/arm64/6.6-android15-8/{build-manifest.json,NOTICE,neozygisk_kernel.ko}
 ```
 
 `build-manifest.json` 固定记录 `source_revision`、`kernel_release`、
@@ -86,13 +86,14 @@ pwsh -NoProfile -File kernel_module/tests/verify_build_manifest.ps1
 
 ## 路径隐藏
 
-`neozygisk_kernel.ko path_hide=1` 用 `vfs_getattr` kretprobe 按 inode 匹配目标路径，对
-`uid >= 10000` 的调用者把成功的 `stat` / `lstat` / `statx` / `fstatat` 返回值
-改写成 `-ENOENT`。`uid 0` 和 `uid 1000` 保持可见。
+`neozygisk_kernel.ko path_hide=1` 用 `vfs_getattr` / `inode_permission` kretprobe 按 inode
+匹配目标路径，并在 `arm64` 上补充 `__arm64_sys_newfstatat` / `__arm64_sys_statx` syscall kretprobe
+以覆盖 LTO 内联 VFS 路径的场景。对 `uid >= 10000` 的调用者把匹配路径的 `stat` / `lstat` /
+`statx` / `fstatat` 返回值改写成 `-ENOENT`（并清零用户态缓冲区防止元数据泄露），`uid 0` 和
+`uid 1000` 保持可见。
 
-不在 kprobe 上下文读取用户路径字符串：该路径需要一个不会缺页睡眠的 nofault
-用户拷贝 API，而目标 stock 内核未导出可用符号。因此当前实现只保留按 inode 匹配的
-`vfs_getattr` 主探针，避免引入原子上下文违规、私有 ABI 依赖和新的 CFI 风险。
+syscall 补充探针通过运行时解析的 `strncpy_from_user_nofault` / `copy_from_user_nofault`
+与 `copy_to_user_nofault` 在原子上下文安全读取并清理用户态缓冲区，避免跨页缺页风险。
 
 模块参数本身的默认值与发布配置 `kernel-modules.conf` 的默认值均为 `path_hide=0`
 （工作目录位于 `0770 system:system` 的 `/data/system_de/neozygisk`，通常无需额外 VFS 隐藏）。
@@ -420,9 +421,10 @@ namespace/privatized/failure/residual 计数。
 
 ## 打包
 
-打包前需要先在 `kernel_module/prebuilt/arm64/` 放好本地构建的
+打包前需要先在 `kernel_module/prebuilt/arm64/<kmi>/` 放好本地构建的
 `neozygisk_kernel.ko`；`module/build.gradle.kts` 会把它打进 Release/Debug ZIP 的
-`kernel/arm64/`，并自动生成 `.sha256`。安装脚本只在这个文件存在时提取；
+`kernel/arm64/<kmi>/`，并自动生成 `.sha256`。安装脚本按运行内核的 Android KMI
+提取对应文件；
 `post-fs-data.sh` 只加载一次运行时模块：
 
 `post-fs-data.sh` 在加载前会调用 `zygisk-ptrace kernel-ping` 并检查 `/proc/modules`。

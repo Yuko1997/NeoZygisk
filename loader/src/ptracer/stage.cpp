@@ -808,14 +808,19 @@ static int print_status_file(const char *name, bool header, bool pause) {
                 path.c_str());
     }
 
+    bool io_ok = file != nullptr;
     if (header) printf("Status of NeoZygisk\n\n");
     if (file != nullptr) {
         char buf[1024];
         size_t nread;
         while ((nread = fread(buf, 1, sizeof(buf), file)) > 0) {
-            fwrite(buf, 1, nread, stdout);
+            if (fwrite(buf, 1, nread, stdout) != nread) {
+                io_ok = false;
+                break;
+            }
         }
-        fclose(file);
+        if (ferror(file)) io_ok = false;
+        if (fclose(file) != 0) io_ok = false;
     }
 
     std::string restart_state;
@@ -825,9 +830,9 @@ static int print_status_file(const char *name, bool header, bool pause) {
         if (!restart_detail.empty()) summary += ": " + restart_detail;
         printf("\trestart:\t%s\n", summary.c_str());
     }
-    fflush(stdout);
+    if (fflush(stdout) != 0) io_ok = false;
 
-    if (file == nullptr) return EXIT_FAILURE;
+    if (!io_ok) return EXIT_FAILURE;
 
     // ksud and apd are also the two whose managers run this behind an action button, which is
     // all we can detect here. The KernelSU manager keeps the output on screen once the action

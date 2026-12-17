@@ -16,6 +16,14 @@ extern bool nz_fd_hide_enabled;
 extern bool nz_hide_module_enabled;
 extern bool nz_module_hidden;
 
+struct cred;
+struct dentry;
+struct file;
+struct file_operations;
+struct mm_struct;
+struct path;
+struct socket;
+
 struct nz_strbuf {
     char *buf;
     size_t size;
@@ -73,6 +81,32 @@ static inline __printf(2, 3) void nz_sb_printf(struct nz_strbuf *sb,
 int nz_ctl_init(void);
 void nz_ctl_exit(void);
 u32 nz_feature_caps(void);
+
+int nz_compat_lifecycle_init(void);
+void nz_compat_tracepoint_synchronize_unregister(void);
+int nz_compat_path_init(void);
+int nz_compat_mnt_init(void);
+int nz_compat_vma_init(void);
+int nz_compat_fd_init(void);
+int nz_compat_anon_inode_getfd(const char *name,
+                               const struct file_operations *fops, void *priv,
+                               int flags);
+int nz_compat_copy_from_kernel_nofault(void *dst, const void *src, size_t size);
+int nz_compat_copy_from_user_nofault(void *dst, const void __user *src,
+                                     size_t size);
+long nz_compat_strncpy_from_user_nofault(char *dst, const void __user *src,
+                                         long count);
+int nz_compat_clear_user_nofault(void __user *dst, size_t size);
+char *nz_compat_dentry_path_raw(struct dentry *dentry, char *buf, int buflen);
+const struct cred *nz_compat_get_task_cred(struct task_struct *task);
+void nz_compat_put_cred(const struct cred *cred);
+int nz_compat_kern_path(const char *name, unsigned int flags,
+                        struct path *path);
+void nz_compat_path_put(const struct path *path);
+struct socket *nz_compat_sock_from_file(struct file *file);
+int nz_compat_stop_machine(int (*fn)(void *), void *data,
+                           const struct cpumask *cpus);
+void nz_compat_mmdrop(struct mm_struct *mm);
 
 int nz_lifecycle_init(void);
 void nz_lifecycle_exit(void);

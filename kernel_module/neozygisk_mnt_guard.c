@@ -724,7 +724,7 @@ static int nz_write_insns(void *dst, const u32 *insns, const u32 *rollback,
     };
     int ret;
 
-    ret = stop_machine(nz_patch_cb, &info, cpu_online_mask);
+    ret = nz_compat_stop_machine(nz_patch_cb, &info, cpu_online_mask);
     if (!ret) ret = info.ret;
     if (ret)
         nz_pr_err("neozygisk_mnt_guard: stop_machine patch failed: %d\n",
@@ -940,7 +940,7 @@ static bool nz_verify_patched_insns(const void *addr, const u32 *expected,
     u32 readback[ARRAY_SIZE(nz_orig_insns)];
 
     if (words == 0 || words > ARRAY_SIZE(readback)) return false;
-    if (copy_from_kernel_nofault(readback, addr, words * sizeof(u32)))
+    if (nz_compat_copy_from_kernel_nofault(readback, addr, words * sizeof(u32)))
         return false;
     return memcmp(readback, expected, words * sizeof(u32)) == 0;
 }
@@ -952,8 +952,9 @@ static int nz_install_hook(void) {
     int i;
     int ret;
 
-    if (copy_from_kernel_nofault(nz_orig_insns, (void *) nz_copy_mnt_ns_addr,
-                                 sizeof(nz_orig_insns))) {
+    if (nz_compat_copy_from_kernel_nofault(nz_orig_insns,
+                                           (void *) nz_copy_mnt_ns_addr,
+                                           sizeof(nz_orig_insns))) {
         nz_pr_err("neozygisk_mnt_guard: cannot read copy_mnt_ns prologue\n");
         return -EFAULT;
     }
@@ -1069,6 +1070,7 @@ static bool nz_starts_with(const char *value, const char *prefix) {
 
 static void nz_note_guard_ns(u32 elapsed_us) {
     unsigned int bucket;
+    unsigned int i;
 
     atomic64_inc(&nz_guard_ns);
     atomic64_add(elapsed_us, &nz_guard_ns_total_us);
@@ -1080,7 +1082,7 @@ static void nz_note_guard_ns(u32 elapsed_us) {
             break;
     }
     bucket = NZ_LATENCY_BUCKETS - 1;
-    for (unsigned int i = 0; i < NZ_LATENCY_BUCKETS; i++) {
+    for (i = 0; i < NZ_LATENCY_BUCKETS; i++) {
         if (elapsed_us <= nz_latency_upper_us[i]) {
             bucket = i;
             break;
@@ -1388,7 +1390,8 @@ static unsigned int nz_collect_candidates(struct mnt_namespace *ns,
         /* Bind-mount root check: skip when mounted at filesystem root. */
         if (!matched && mnt->mnt.mnt_sb &&
             mnt->mnt.mnt_root != mnt->mnt.mnt_sb->s_root) {
-            char *rp = dentry_path_raw(mnt->mnt.mnt_root, root_path, PATH_MAX);
+            char *rp = nz_compat_dentry_path_raw(mnt->mnt.mnt_root, root_path,
+                                                 PATH_MAX);
             if (IS_ERR(rp)) {
                 atomic64_inc(&nz_dpath_failures);
             } else if (nz_starts_with(rp, "/adb/modules")) {
@@ -1506,6 +1509,7 @@ static int nz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
     char ksu_source[64] = {0};
     unsigned int capacity;
     unsigned int count;
+    unsigned int i;
     unsigned int pass;
     u64 start_ns;
     u32 elapsed_us;
@@ -1588,7 +1592,7 @@ static int nz_apply_guard_locked(struct mnt_namespace *ns, char *path_buf,
         nz_sort_candidates(candidates, count);
         before_mounts = ns->mounts;
         write_seqlock(nz_syms.mount_lock);
-        for (unsigned int i = 0; i < count; i++) {
+        for (i = 0; i < count; i++) {
             struct mount *m = candidates[i];
 
             if (!m || m->mnt_ns != ns || (m->mnt.mnt_flags & MNT_UMOUNT))
@@ -2372,6 +2376,8 @@ int nz_mnt_guard_handle_cmd(char *cmd) {
     } else if (!strcmp(cmd, "guard_stats off") || !strcmp(cmd, "guard_stats=0")) {
         WRITE_ONCE(nz_guard_stats, false);
     } else if (!strcmp(cmd, "guard_stats reset")) {
+        unsigned int bucket;
+
         atomic64_set(&nz_guarded_namespaces, 0);
         atomic64_set(&nz_scanned_mounts, 0);
         atomic64_set(&nz_candidate_mounts, 0);
@@ -2379,7 +2385,7 @@ int nz_mnt_guard_handle_cmd(char *cmd) {
         atomic64_set(&nz_guard_ns, 0);
         atomic64_set(&nz_guard_ns_total_us, 0);
         atomic64_set(&nz_guard_ns_max_us, 0);
-        for (unsigned int bucket = 0; bucket < NZ_LATENCY_BUCKETS; bucket++)
+        for (bucket = 0; bucket < NZ_LATENCY_BUCKETS; bucket++)
             atomic64_set(&nz_guard_ns_hist[bucket], 0);
         atomic_set(&nz_last_guard_pid, 0);
         atomic_set(&nz_last_guard_us, 0);
@@ -2397,6 +2403,9 @@ int nz_mnt_guard_init(void) {
         nz_pr_info("neozygisk_mnt_guard: disabled\n");
         return 0;
     }
+
+    ret = nz_compat_mnt_init();
+    if (ret) return ret;
 
     INIT_DELAYED_WORK(&nz_pending_work, nz_pending_work_fn);
     nz_pending_work_initialized = true;

@@ -19,6 +19,7 @@ use crate::utils;
 use crate::{constants, lp_select, root_impl};
 use anyhow::{Context as AnyhowContext, Result, bail};
 use log::{debug, error, info, trace, warn};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Error, ErrorKind, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -27,8 +28,8 @@ use std::{
     path::Path,
     process::{Child, Command},
     sync::atomic::{AtomicU64, Ordering},
-    sync::mpsc::{self, SyncSender, TrySendError},
-    sync::{Arc, Mutex, RwLock},
+    sync::mpsc::{self, SyncSender},
+    sync::{Arc, Condvar, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -49,13 +50,93 @@ struct Request {
     enqueued_at: Instant,
 }
 
+struct RequestQueueState {
+    pending: VecDeque<Request>,
+    waiting: usize,
+    closed: bool,
+}
+
+struct RequestQueueInner {
+    state: Mutex<RequestQueueState>,
+    available: Condvar,
+    capacity: usize,
+}
+
+#[derive(Debug)]
+enum EnqueueError {
+    Full,
+    Disconnected,
+}
+
+impl std::fmt::Display for EnqueueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => f.write_str("queue full"),
+            Self::Disconnected => f.write_str("queue disconnected"),
+        }
+    }
+}
+
+impl std::error::Error for EnqueueError {}
+
 struct RequestQueue {
-    sender: SyncSender<Request>,
+    inner: Arc<RequestQueueInner>,
 }
 
 impl RequestQueue {
-    fn enqueue(&self, request: Request) -> Result<(), TrySendError<Request>> {
-        self.sender.try_send(request)
+    fn new(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(RequestQueueInner {
+                state: Mutex::new(RequestQueueState {
+                    pending: VecDeque::with_capacity(capacity),
+                    waiting: 0,
+                    closed: false,
+                }),
+                available: Condvar::new(),
+                capacity,
+            }),
+        }
+    }
+
+    fn enqueue(&self, request: Request) -> std::result::Result<(), EnqueueError> {
+        let should_notify = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.closed {
+                return Err(EnqueueError::Disconnected);
+            }
+            if state.pending.len() >= self.inner.capacity {
+                return Err(EnqueueError::Full);
+            }
+            state.pending.push_back(request);
+            state.waiting > 0
+        };
+        if should_notify {
+            self.inner.available.notify_one();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RequestQueue {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.closed = true;
+        self.inner.available.notify_all();
+    }
+}
+
+fn pop_request(inner: &RequestQueueInner) -> Option<Request> {
+    let mut state = inner.state.lock().unwrap();
+    loop {
+        if let Some(request) = state.pending.pop_front() {
+            return Some(request);
+        }
+        if state.closed {
+            return None;
+        }
+        state.waiting += 1;
+        state = inner.available.wait(state).unwrap();
+        state.waiting -= 1;
     }
 }
 
@@ -295,26 +376,21 @@ fn request_worker_count() -> usize {
 }
 
 fn start_request_workers(context: &Arc<AppContext>) -> Result<RequestQueue> {
-    let (sender, receiver) = mpsc::sync_channel::<Request>(REQUEST_QUEUE_SIZE);
-    let receiver = Arc::new(Mutex::new(receiver));
+    let queue = RequestQueue::new(REQUEST_QUEUE_SIZE);
     let worker_count = request_worker_count();
     for index in 0..worker_count {
-        let receiver = Arc::clone(&receiver);
+        let inner = Arc::clone(&queue.inner);
         let context = Arc::clone(context);
         thread::Builder::new()
             .name(format!("zygiskd-ipc-{index}"))
             .spawn(move || {
-                loop {
-                    let request = receiver.lock().unwrap().recv();
-                    let Ok(request) = request else { break };
+                while let Some(request) = pop_request(&inner) {
                     context.request_stats.record_wait(request.enqueued_at.elapsed());
                     run_request(request, &context);
                 }
             })?;
     }
-    Ok(RequestQueue {
-        sender,
-    })
+    Ok(queue)
 }
 
 fn start_stats_reporter(
@@ -341,6 +417,7 @@ fn start_stats_reporter(
                 let Some(context) = context.upgrade() else {
                     break;
                 };
+                context.reap_companions();
                 let modules = context.modules();
                 if !published_modules.ptr_eq(&Arc::downgrade(&modules)) {
                     report = StatusReport::new(root_impl::get(), &modules.modules);
@@ -417,7 +494,10 @@ fn handle_connection(
     stream.set_write_timeout(Some(REQUEST_IO_TIMEOUT))?;
     let header_start = Instant::now();
     let header = stream.read_u8();
-    context.request_stats.record_header(header_start.elapsed(), header.is_err());
+    let now = Instant::now();
+    context
+        .request_stats
+        .record_header(now.saturating_duration_since(header_start), header.is_err());
     let action = header?;
     let action = DaemonSocketAction::try_from(action)
         .with_context(|| format!("Invalid daemon action code: {}", action))?;
@@ -462,10 +542,10 @@ fn handle_connection(
             // Name the process this answers for. The controller cannot work it out from the
             // outside: our library stays mapped in a zygote whether or not the heartbeat
             // ever reached a daemon, and only one of those two is hooked.
-            let mut msg = Vec::<u8>::new();
-            msg.extend_from_slice(&constants::ZYGOTE_INJECTED.to_le_bytes());
-            msg.extend_from_slice(&(peer_pid.to_le_bytes().len() as u32).to_le_bytes());
-            msg.extend_from_slice(&peer_pid.to_le_bytes());
+            let mut msg = [0u8; 12];
+            msg[0..4].copy_from_slice(&constants::ZYGOTE_INJECTED.to_le_bytes());
+            msg[4..8].copy_from_slice(&(size_of_val(&peer_pid) as u32).to_le_bytes());
+            msg[8..12].copy_from_slice(&peer_pid.to_le_bytes());
             utils::unix_datagram_sendto(&context.controller_socket, &msg)?;
         }
         DaemonSocketAction::ZygoteRestart => {
@@ -540,11 +620,15 @@ fn handle_connection(
         | DaemonSocketAction::ReadModulesBatch
         | DaemonSocketAction::UpdateMountNamespace
         | DaemonSocketAction::GetModuleDir => {
-            enqueue_request(requests, &context.request_stats, Request {
-                action,
-                stream,
-                enqueued_at: Instant::now(),
-            })?;
+            enqueue_request(
+                requests,
+                &context.request_stats,
+                Request {
+                    action,
+                    stream,
+                    enqueued_at: now,
+                },
+            )?;
         }
     }
     Ok(())
@@ -555,11 +639,11 @@ fn enqueue_request(queue: &RequestQueue, stats: &RequestStats, request: Request)
     stats.reserve();
     match queue.enqueue(request) {
         Ok(()) => Ok(()),
-        Err(TrySendError::Full(_)) => {
+        Err(EnqueueError::Full) => {
             stats.reject();
             bail!("IPC queue full for {action:?}")
         }
-        Err(TrySendError::Disconnected(_)) => {
+        Err(EnqueueError::Disconnected) => {
             stats.reject();
             bail!("IPC workers stopped for {action:?}")
         }
@@ -596,10 +680,10 @@ fn run_request(
     let result = match action {
         DaemonSocketAction::GetProcessFlags => handle_get_process_flags(&mut stream),
         DaemonSocketAction::ReadModules => {
-            handle_read_modules(&mut stream, &module_snapshot(context).modules)
+            handle_read_modules(&mut stream, &context.modules().modules)
         }
         DaemonSocketAction::ReadModulesBatch => {
-            handle_read_modules_batch(&mut stream, &module_snapshot(context))
+            handle_read_modules_batch(&mut stream, &context.modules())
         }
         DaemonSocketAction::UpdateMountNamespace => {
             handle_update_mount_namespace(&mut stream, &context.mount_manager, context.mount_guard_policy)
@@ -1072,14 +1156,6 @@ fn handle_read_modules(stream: &mut UnixStream, modules: &[Module]) -> Result<()
     Ok(())
 }
 
-/// One snapshot for the whole reply, so the count written first always matches the number
-/// of entries that follow even if a refresh lands mid-reply. Every injected process comes
-/// through here, which is also what keeps a dead companion from staying a zombie.
-fn module_snapshot(context: &AppContext) -> Arc<ModuleSnapshot> {
-    context.reap_companions();
-    context.modules()
-}
-
 fn handle_read_modules_batch(stream: &mut UnixStream, snapshot: &ModuleSnapshot) -> Result<()> {
     stream.write_all(&snapshot.batch_header)?;
     for chunk in snapshot.modules.chunks(MAX_FDS_PER_MESSAGE) {
@@ -1130,6 +1206,7 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
 
     // If no companion exists, try to spawn one.
     if companion.is_none() {
+        context.reap_companions();
         let spawn_gen = context.zygote_generation.load(Ordering::Acquire);
         match spawn_companion(context, module.name(), module.lib_fd.as_fd()) {
             Ok(Some(sock)) => {
@@ -1226,6 +1303,31 @@ mod tests {
             enqueued_at: Instant::now(),
         })?;
         assert_eq!(client.read_usize()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn request_queue_enforces_capacity_and_closes_on_drop() -> Result<()> {
+        let queue = RequestQueue::new(1);
+        let inner = Arc::clone(&queue.inner);
+        let (_c1, s1) = UnixStream::pair()?;
+        let (_c2, s2) = UnixStream::pair()?;
+        queue.enqueue(Request {
+            action: DaemonSocketAction::ReadModulesBatch,
+            stream: s1,
+            enqueued_at: Instant::now(),
+        })?;
+        assert!(matches!(
+            queue.enqueue(Request {
+                action: DaemonSocketAction::ReadModulesBatch,
+                stream: s2,
+                enqueued_at: Instant::now(),
+            }),
+            Err(EnqueueError::Full)
+        ));
+        assert!(pop_request(&inner).is_some());
+        drop(queue);
+        assert!(pop_request(&inner).is_none());
         Ok(())
     }
 

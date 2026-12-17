@@ -931,16 +931,20 @@ fn run_helper_process(
 /// A helper that answered and then stopped exiting would otherwise hold a descriptor and
 /// a process slot for as long as the daemon runs.
 fn wait_bounded(child: &mut Child, deadline: Instant) -> Result<std::process::ExitStatus> {
+    let mut backoff = Duration::from_micros(100);
+    let max_backoff = Duration::from_millis(10);
     loop {
         if let Some(status) = child.try_wait().context("cannot poll the helper process")? {
             return Ok(status);
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             warn!("the helper outlived its report; killing it");
             let _ = child.kill();
             return child.wait().context("cannot reap the killed helper");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(backoff.min(deadline - now));
+        backoff = (backoff * 4).min(max_backoff);
     }
 }
 

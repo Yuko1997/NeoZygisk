@@ -79,7 +79,7 @@ pub fn ping() -> Option<u32> {
 const _: () = assert!(std::mem::size_of::<NzCtlReq>() == 48);
 
 pub fn read_status(target: u32) -> Option<String> {
-    let mut buf = vec![0u8; 4096];
+    let mut stack_buf = [0u8; 4096];
     let mut req = NzCtlReq {
         magic: 0,
         version: 0,
@@ -87,15 +87,15 @@ pub fn read_status(target: u32) -> Option<String> {
         target,
         status: 0,
         result: 0,
-        buf_ptr: buf.as_mut_ptr() as u64,
-        buf_len: (buf.len() - 1) as u32,
+        buf_ptr: stack_buf.as_mut_ptr() as u64,
+        buf_len: (stack_buf.len() - 1) as u32,
         out_len: 0,
     };
     invoke(&mut req).ok()?;
-    let mut len = (req.out_len as usize).min(buf.len() - 1);
+    let len = (req.out_len as usize).min(stack_buf.len() - 1);
     if req.result > len as i64 && req.result <= 65536 {
         let needed = (req.result as usize) + 1;
-        buf.resize(needed, 0);
+        let mut heap_buf = vec![0u8; needed];
         let mut retry = NzCtlReq {
             magic: 0,
             version: 0,
@@ -103,15 +103,19 @@ pub fn read_status(target: u32) -> Option<String> {
             target,
             status: 0,
             result: 0,
-            buf_ptr: buf.as_mut_ptr() as u64,
-            buf_len: (buf.len() - 1) as u32,
+            buf_ptr: heap_buf.as_mut_ptr() as u64,
+            buf_len: (heap_buf.len() - 1) as u32,
             out_len: 0,
         };
         if invoke(&mut retry).is_ok() {
-            len = (retry.out_len as usize).min(buf.len() - 1);
+            let retry_len = (retry.out_len as usize).min(heap_buf.len() - 1);
+            heap_buf.truncate(retry_len);
+            return String::from_utf8(heap_buf).ok();
         }
     }
-    String::from_utf8(buf[..len].to_vec()).ok()
+    std::str::from_utf8(&stack_buf[..len])
+        .ok()
+        .map(str::to_owned)
 }
 
 pub fn write_cmd(target: u32, cmd: &str) -> io::Result<()> {

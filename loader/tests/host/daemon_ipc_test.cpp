@@ -251,6 +251,23 @@ void test_clean_namespace_status(int listener) {
     failed.join();
 }
 
+void test_nonblocking_zygote_restart(int listener) {
+    section("zygote restart notices are queued without blocking on a full listener");
+    require(listen(listener, 1) == 0);
+    // Bound the test too, so a blocking connect regression fails instead of hanging.
+    alarm(5);
+    int queued = 0;
+    while (queued < 8 && zygiskd::TryZygoteRestart()) ++queued;
+    alarm(0);
+    CHECK(queued > 0);
+    CHECK(queued < 8);
+    for (int i = 0; i < queued; ++i) {
+        accept_action(listener, SocketAction::ZygoteRestart);
+    }
+    require(zygiskd::TryZygoteRestart());
+    accept_action(listener, SocketAction::ZygoteRestart);
+}
+
 }  // namespace
 
 int main() {
@@ -274,6 +291,7 @@ int main() {
     test_cache_namespace_status(listener);
     test_kernel_mount_guard_capabilities(listener);
     test_clean_namespace_status(listener);
+    test_nonblocking_zygote_restart(listener);
     unlink(path.c_str());
     rmdir(directory);
     return test_summary("daemon_ipc_test");

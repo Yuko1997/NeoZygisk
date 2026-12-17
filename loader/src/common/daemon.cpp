@@ -377,6 +377,13 @@ void ZygoteRestart() {
     }
 }
 
+bool TryZygoteRestart() {
+    UniqueFd fd = connect_daemon(1, SOCK_NONBLOCK);
+    if (fd == -1) return false;
+    const auto action = static_cast<uint8_t>(SocketAction::ZygoteRestart);
+    return send(fd, &action, sizeof(action), MSG_NOSIGNAL) == sizeof(action);
+}
+
 bool RefreshModules(bool ignore_disable) {
     // Same retry budget as PingHeartbeat: a rearm can reach here immediately after the
     // monitor forked the daemon, before it has bound its socket, and the whole point of

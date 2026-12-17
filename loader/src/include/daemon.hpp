@@ -107,6 +107,9 @@ int GetModuleDir(size_t index);
 
 void ZygoteRestart();
 
+/// Queues the restart notice without waiting for a busy daemon to accept a connection.
+bool TryZygoteRestart();
+
 /// Asks the daemon to rebuild its module snapshot from disk, and waits for the result.
 /// Synchronous on purpose: the rearm path must not inject against a stale snapshot. The
 /// flag travels with the request, so it holds for this daemon's later rescans as well.

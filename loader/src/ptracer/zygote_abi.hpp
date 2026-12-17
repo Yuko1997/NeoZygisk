@@ -80,6 +80,7 @@ private:
     /// Live process identities known to be zygotes for this ABI, independent of a daemon
     /// session. `Injected` is still published only after the current daemon answers for one.
     std::set<pid_t> zygote_pids_;
+    bool daemon_needs_zygote_restart_ = false;
 
     /// Zygotes whose injector has not answered yet. An entry is consumed by the heartbeat
     /// or dropped when the injector fails.

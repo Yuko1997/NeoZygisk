@@ -66,6 +66,9 @@ void ZygoteAbiManager::notify_injected(pid_t pid) {
     const bool expected = injecting_.erase(pid) > 0;
     if (!expected && zygote_pids_.count(pid) == 0) return;
     zygote_pids_.insert(pid);
+    // The spawn injector sends the notice before its heartbeat. A standalone
+    // replacement queues it in rearm() before launching the injector.
+    if (expected) daemon_needs_zygote_restart_ = false;
     status_.zygote = ZygoteState::Injected;
     monitor_.track_steady_pid(pid);
     monitor_.note_injection_activity();
@@ -81,6 +84,7 @@ void ZygoteAbiManager::notify_zygote_exited(pid_t pid) {
     const bool was_zygote = zygote_pids_.erase(pid) > 0;
     injecting_.erase(pid);
     hooked_.erase(pid);
+    if (was_zygote && zygote_pids_.empty()) daemon_needs_zygote_restart_ = true;
     if (was_zygote && status_.zygote != ZygoteState::NeedsRestart) {
         bool still_injected = false;
         if (status_.daemon_running) {
@@ -126,6 +130,7 @@ bool ZygoteAbiManager::ensure_daemon_created() {
         // but `Injected` is republished only when the replacement daemon answers a heartbeat.
         hooked_.clear();
         injecting_.clear();
+        daemon_needs_zygote_restart_ = false;
         status_.zygote = ZygoteState::NotInjected;
         auto pid = fork();
         if (pid < 0) {
@@ -363,6 +368,13 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
         return RearmResult::NoZygote;
     }
 
+    // An explicit rearm can see the replacement before the lifecycle tick
+    // observes the old PID's exit.
+    if (!zygote_pids_.empty() &&
+        std::none_of(zygote_pids.begin(), zygote_pids.end(),
+                     [this](pid_t pid) { return zygote_pids_.count(pid) != 0; })) {
+        daemon_needs_zygote_restart_ = true;
+    }
     zygote_pids_.clear();
     zygote_pids_.insert(zygote_pids.begin(), zygote_pids.end());
 
@@ -391,6 +403,16 @@ RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
             LOGI("rearm: zygote (pid %d) has an injector of its own on it, leaving it alone", pid);
             injecting_any = true;
         } else if (!has_library_mapped(pid, "libzygisk.so")) {
+            if (daemon_needs_zygote_restart_) {
+                // The daemon handles this request in accept order, before the
+                // injector's refresh and the new system_server's namespace capture.
+                if (!zygiskd::TryZygoteRestart()) {
+                    PLOGE("rearm: queue zygote restart for daemon%s", abi_name_);
+                    return RearmResult::Failed;
+                }
+                daemon_needs_zygote_restart_ = false;
+                LOGI("rearm: notified daemon%s of zygote replacement (pid %d)", abi_name_, pid);
+            }
             const auto attach = attach_running(pid, "--standalone", "zygote", ignore_disable);
             if (attach == AttachResult::Started) {
                 injecting_any = true;

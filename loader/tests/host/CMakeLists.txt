@@ -69,6 +69,9 @@ target_include_directories(steady_state_test PRIVATE
 )
 
 enable_testing()
+add_executable(status_content_test status_content_test.cpp)
+target_include_directories(status_content_test PRIVATE ${LOADER_SRC}/include)
+add_test(NAME status_content_test COMMAND status_content_test)
 add_test(NAME mount_marker_test COMMAND mount_marker_test)
 add_test(NAME mount_info_test COMMAND mount_info_test)
 add_test(NAME mount_plan_test COMMAND mount_plan_test)

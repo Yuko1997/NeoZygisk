@@ -18,13 +18,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <sstream>
 #include <string_view>
 
 #include "daemon.hpp"
 #include "files.hpp"
 #include "logging.hpp"
 #include "monitor.hpp"
+#include "status_content.hpp"
 #include "steady_state.hpp"
 #include "utils.hpp"
 #include "zygote_next_cleanup.hpp"
@@ -315,9 +315,7 @@ void AppMonitor::write_monitor_status_section(std::string &status_text) {
     }
 }
 
-void AppMonitor::write_abi_status_section(std::string &status_text, std::string &daemon_detail,
-                                          const Status &daemon_status,
-                                          bool include_daemon_detail) {
+void AppMonitor::write_abi_status_section(std::string &status_text, const Status &daemon_status) {
     auto abi_name = this->zygote_.abi_name_;
     if (!daemon_status.supported) return;
 
@@ -347,85 +345,69 @@ void AppMonitor::write_abi_status_section(std::string &status_text, std::string 
     status_text += "\n\tdaemon";
     status_text += abi_name;
     status_text += ":";
-    if (daemon_status.daemon_running) {
-        status_text += "\t😋 running";
-        // What the daemon reports about itself -- the root implementation and the
-        // modules it loaded -- is a block of its own, not a continuation of this line.
-        if (include_daemon_detail) daemon_detail = daemon_status.daemon_info;
-    } else {
-        status_text += "\t❌ crashed";
-        if (include_daemon_detail && !daemon_status.daemon_error_info.empty()) {
-            status_text += " (";
-            status_text += daemon_status.daemon_error_info;
-            status_text += ")";
-        }
+    status_text += daemon_status.daemon_running ? "\t😋 running" : "\t❌ crashed";
+}
+
+static bool write_status_file(const std::string &path, const std::string &text) {
+    auto file = xopen_file(path.c_str(), "w");
+    if (!file || fwrite(text.data(), 1, text.size(), file.get()) != text.size() ||
+        fclose(file.release()) != 0) {
+        PLOGE("write %s", path.c_str());
+        return false;
     }
+    return true;
+}
+
+static void append_block(std::string &out, std::string_view block) {
+    while (!block.empty() && block.back() == '\n') block.remove_suffix(1);
+    if (block.empty()) return;
+    if (!out.empty()) out += "\n\n";
+    out += block;
 }
 
 void AppMonitor::update_status() {
-    auto prop_file = xopen_file(prop_path_.c_str(), "w");
-    if (!prop_file) {
-        PLOGE("open module.prop");
-        return;
+    const auto &daemon_status = zygote_.get_status();
+    std::string common;
+    write_monitor_status_section(common);
+    write_abi_status_section(common, daemon_status);
+    std::string native;
+    write_native_status_section(native);
+
+    // The WebUI must never parse daemon-provided text as an authoritative key.
+    std::string status = common + native + "\n";
+    if (status != last_status_ || !status_content_matches(status_path_.c_str(), status)) {
+        const auto temp = status_path_ + ".tmp";
+        if (!write_status_file(temp, status)) {
+            unlink(temp.c_str());
+        } else if (std::rename(temp.c_str(), status_path_.c_str()) != 0) {
+            PLOGE("rename status");
+            unlink(temp.c_str());
+        } else {
+            last_status_ = std::move(status);
+        }
     }
 
-    // The live state of the monitor and of each ABI, as one aligned block.
-    std::string status_text;
-    write_monitor_status_section(status_text);
-
-    const auto daemon_status = zygote_.get_status();
-    std::string daemon_detail;
-    write_abi_status_section(status_text, daemon_detail, daemon_status, true);
-    write_native_status_section(status_text);
-
-    // Blocks separated by one blank line, so the layout follows what the information is
-    // rather than module.prop's key order. An absent block drops out entirely.
-    std::stringstream ss;
-    for (const auto &block : {metadata_section_, status_text, daemon_detail, description_}) {
-        auto trimmed = std::string_view(block);
-        while (!trimmed.empty() && trimmed.back() == '\n') trimmed.remove_suffix(1);
-        if (trimmed.empty()) continue;
-        if (ss.tellp() > 0) ss << "\n\n";
-        ss << trimmed;
+    if (daemon_status.supported && !daemon_status.daemon_running &&
+        !daemon_status.daemon_error_info.empty()) {
+        common += " (" + daemon_status.daemon_error_info + ")";
     }
-    ss << "\n";
+    common += native;
+    std::string display;
+    append_block(display, metadata_section_);
+    append_block(display, common);
+    if (daemon_status.supported && daemon_status.daemon_running) {
+        append_block(display, daemon_status.daemon_info);
+    }
+    append_block(display, description_);
+    display += "\n";
+    if ((display != last_display_ || !status_content_matches(prop_path_.c_str(), display)) &&
+        write_status_file(prop_path_, display)) {
+        last_display_ = std::move(display);
+    }
+    sync_module_card(daemon_status);
+}
 
-    std::string final_output = ss.str();
-    fwrite(final_output.c_str(), 1, final_output.length(), prop_file.get());
-
-    // The WebUI consumes only this file, so module-controlled text from the
-    // daemon info blob can never be interpreted as an authoritative status key.
-    const std::string status_temp_path = status_path_ + ".tmp";
-    auto status_file = xopen_file(status_temp_path.c_str(), "w");
-    if (!status_file) {
-        PLOGE("open status");
-        return;
-    }
-    std::string authoritative_status;
-    write_monitor_status_section(authoritative_status);
-    std::string ignored_detail;
-    write_abi_status_section(authoritative_status, ignored_detail, daemon_status, false);
-    write_native_status_section(authoritative_status);
-    authoritative_status += "\n";
-    if (fwrite(authoritative_status.c_str(), 1, authoritative_status.length(), status_file.get()) !=
-        authoritative_status.length()) {
-        PLOGE("write status");
-        status_file.reset();
-        unlink(status_temp_path.c_str());
-        return;
-    }
-    if (fflush(status_file.get()) != 0) {
-        PLOGE("flush status");
-        status_file.reset();
-        unlink(status_temp_path.c_str());
-        return;
-    }
-    status_file.reset();
-    if (std::rename(status_temp_path.c_str(), status_path_.c_str()) == -1) {
-        PLOGE("rename status");
-        unlink(status_temp_path.c_str());
-    }
-
+void AppMonitor::sync_module_card(const Status &daemon_status) {
     // Keep /data/adb/modules/<id>/module.prop description in sync with one overall
     // status emoji for the module card. Re-read the live file on change so an
     // online module update is never clobbered by a stale boot-time snapshot.
@@ -587,6 +569,8 @@ bool AppMonitor::prepare_environment() {
     // a root shell, whose working directory is wherever the user happened to be.
     auto module_prop = get_module_dir() + "/module.prop";
     module_prop_path_ = module_prop;
+    last_display_.clear();
+    last_status_.clear();
     last_mod_prop_emoji_.clear();
     last_mod_prop_ino_ = 0;
     last_mod_prop_mtime_sec_ = 0;

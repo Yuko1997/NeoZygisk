@@ -229,8 +229,8 @@ private:
 
     void set_tracing_state(TracingState state);
     void write_monitor_status_section(std::string &status_text);
-    void write_abi_status_section(std::string &status_text, std::string &daemon_detail,
-                                  const Status &daemon_status, bool include_daemon_detail);
+    void write_abi_status_section(std::string &status_text, const Status &daemon_status);
+    void sync_module_card(const Status &daemon_status);
     void write_native_status_section(std::string &status_text);
     const char *module_status_emoji(const Status &daemon_status) const;
     bool steady_detach_ready(long long now_ms) const;
@@ -253,6 +253,8 @@ private:
     std::string monitor_stop_reason_;
     std::string prop_path_;
     std::string status_path_;
+    std::string last_display_;
+    std::string last_status_;
     std::string module_prop_path_;
     std::string last_mod_prop_emoji_;
     ino_t last_mod_prop_ino_ = 0;

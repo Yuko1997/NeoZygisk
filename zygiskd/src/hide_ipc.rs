@@ -10,8 +10,8 @@
 //! can retain `hide_fd` across specialization without spawning per-process
 //! daemon threads.
 
+use crate::ipc::UnixStreamExt;
 use crate::kernel_ctl;
-use crate::utils::UnixStreamExt;
 use anyhow::{Context, Result};
 use log::{debug, warn};
 use std::io::{ErrorKind, Read, Write};

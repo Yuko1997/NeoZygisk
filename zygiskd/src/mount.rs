@@ -32,8 +32,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use passfd::FdPassingExt;
-
+use crate::ipc::{recv_fd, send_fds, take_inherited_stream};
 use crate::root_impl;
 
 /// The two types of mount namespaces the daemon manages.
@@ -250,7 +249,7 @@ pub fn run_helper(args: &[String]) -> i32 {
             .context("mount-helper needs a socket descriptor")?
             .parse()
             .context("mount-helper received an invalid socket descriptor")?;
-        Ok((pid, kind, unsafe { UnixStream::from_raw_fd(fd) }))
+        Ok((pid, kind, take_inherited_stream(fd)?))
     })();
 
     let (pid, kind, mut stream) = match parsed {
@@ -299,7 +298,7 @@ pub fn run_clean_helper(args: &[String]) -> i32 {
             .context("clean-helper needs a socket descriptor")?
             .parse()
             .context("clean-helper received an invalid socket descriptor")?;
-        Ok((pid, unsafe { UnixStream::from_raw_fd(fd) }))
+        Ok((pid, take_inherited_stream(fd)?))
     })();
 
     let (pid, mut stream) = match parsed {
@@ -431,8 +430,8 @@ fn capture(pid: i32, namespace_type: MountNamespace, stream: &mut UnixStream) ->
     if let Err(e) = stream.write_all(&encoded) {
         return Report::error(STAGE_NS_FD, errno_of(&e));
     }
-    if let Err(e) = stream.send_fd(ns_file.as_raw_fd()) {
-        return Report::error(STAGE_NS_FD, errno_of(&e));
+    if let Err(e) = send_fds(stream, &[ns_file.as_fd()]) {
+        return Report::error(STAGE_NS_FD, errno_of_anyhow(&e));
     }
     Report::ok(attempted)
 }
@@ -441,6 +440,7 @@ fn errno_of_anyhow(error: &anyhow::Error) -> i32 {
     error
         .downcast_ref::<Error>()
         .and_then(|e| e.raw_os_error())
+        .or_else(|| error.downcast_ref::<rustix::io::Errno>().map(|e| e.raw_os_error()))
         .unwrap_or(libc::EIO)
 }
 
@@ -685,8 +685,23 @@ impl MountNamespaceManager {
     /// * `pid` - The PID of a process currently in the target mount namespace.
     /// * `namespace_type` - The type of namespace to capture.
     pub fn save_mount_namespace(&self, pid: i32, namespace_type: MountNamespace) -> Result<()> {
+        self.capture_and_publish(pid, namespace_type, None)
+    }
+
+    fn capture_and_publish(
+        &self,
+        pid: i32,
+        namespace_type: MountNamespace,
+        expected_generation: Option<u64>,
+    ) -> Result<()> {
         let (generation, revision) = {
             let mut slot = self.slot(namespace_type).lock().unwrap();
+            if expected_generation.is_some_and(|expected| expected != slot.generation) {
+                bail!(
+                    "the {} namespace was retired before retry ran",
+                    describe(namespace_type)
+                );
+            }
             if slot.view.is_some() && !slot.stale {
                 return Ok(());
             }
@@ -764,16 +779,7 @@ impl MountNamespaceManager {
 
     /// Captures and publishes `Clean` only if `generation` is still current.
     pub fn save_clean_for_generation(&self, pid: i32, expected_generation: u64) -> Result<()> {
-        {
-            let slot = self.clean.lock().unwrap();
-            if slot.generation != expected_generation {
-                bail!(
-                    "the {} namespace was retired before retry ran",
-                    describe(MountNamespace::Clean)
-                );
-            }
-        }
-        self.save_mount_namespace(pid, MountNamespace::Clean)
+        self.capture_and_publish(pid, MountNamespace::Clean, Some(expected_generation))
     }
 
     /// Releases the background retry slot if it still belongs to `generation`.
@@ -1006,10 +1012,8 @@ pub fn clean_namespace(pid: i32) -> Result<()> {
 
 fn read_helper_reply(stream: &mut UnixStream) -> Result<(Report, Option<OwnedFd>)> {
     let report = read_report(stream)?;
-    let raw = stream
-        .recv_fd()
-        .context("the helper did not send its namespace descriptor")?;
-    Ok((report, Some(unsafe { OwnedFd::from_raw_fd(raw) })))
+    let fd = recv_fd(stream)?.context("the helper did not send its namespace descriptor")?;
+    Ok((report, Some(fd)))
 }
 
 fn read_report(stream: &mut UnixStream) -> Result<Report> {

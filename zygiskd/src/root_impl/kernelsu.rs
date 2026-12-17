@@ -14,6 +14,7 @@
 //! All subsequent calls are then dispatched to the correct implementation instantly,
 //! avoiding any repeated detection overhead.
 
+use super::VersionStatus;
 use crate::constants::MIN_KSU_VERSION;
 use log::{info, warn};
 use std::ffi::c_char;
@@ -42,7 +43,7 @@ struct DetectionResult {
     /// The communication channel to use (ioctl or prctl).
     method: Method,
     /// The determined version status of KernelSU.
-    version: Version,
+    version: VersionStatus,
 }
 
 /// Lazily initialized detection result. This `OnceLock` is the cornerstone of the module's
@@ -148,18 +149,11 @@ static LEGACY_VARIANT: OnceLock<KernelSUVariant> = OnceLock::new();
 /// Lazily initialized capability flag for the legacy prctl method. Only used if fallback occurs.
 static LEGACY_SUPPORTS_MANAGER_UID: OnceLock<bool> = OnceLock::new();
 
-/// Represents the detected version status of KernelSU, independent of the communication method.
-#[derive(Clone, Copy)]
-pub enum Version {
-    Supported,
-    TooOld,
-}
-
 // --- Core Detection and Dispatch Logic ---
 
 /// Detects if KernelSU is active and its version, determining the correct communication method.
 /// This function implements the "ioctl-first, prctl-fallback" strategy and caches the result.
-pub fn detect_version() -> Option<Version> {
+pub(super) fn detect_version() -> Option<VersionStatus> {
     // `get_or_init` ensures the complex detection logic within the closure runs exactly once.
     // The closure's return value of type `Option<DetectionResult>` is then cached in `KSU_RESULT`.
     let result = KSU_RESULT.get_or_init(|| {
@@ -180,13 +174,13 @@ pub fn detect_version() -> Option<Version> {
                         // Version is supported and ksud exists. Cache the result and finish.
                         return Some(DetectionResult {
                             method,
-                            version: Version::Supported,
+                            version: VersionStatus::Supported,
                         });
                     } else if version_code < MIN_KSU_VERSION {
                         // Version is too old but detected. Cache the result and finish.
                         return Some(DetectionResult {
                             method,
-                            version: Version::TooOld,
+                            version: VersionStatus::TooOld,
                         });
                     }
                     // If ksud is missing we fall through, treating it as if this method
@@ -216,12 +210,12 @@ pub fn detect_version() -> Option<Version> {
             if MIN_KSU_VERSION <= version_code && Path::new("/data/adb/ksud").exists() {
                 return Some(DetectionResult {
                     method,
-                    version: Version::Supported,
+                    version: VersionStatus::Supported,
                 });
             } else if version_code < MIN_KSU_VERSION {
                 return Some(DetectionResult {
                     method,
-                    version: Version::TooOld,
+                    version: VersionStatus::TooOld,
                 });
             }
         }
@@ -232,7 +226,7 @@ pub fn detect_version() -> Option<Version> {
     });
 
     // After the cache is populated (or retrieved), map the cached `DetectionResult`
-    // to this function's public return type, `Option<Version>`.
+    // to this function's public return type, `Option<VersionStatus>`.
     result.as_ref().map(|r| r.version)
 }
 

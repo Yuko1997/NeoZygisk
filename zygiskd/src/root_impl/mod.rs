@@ -28,56 +28,89 @@ pub enum RootImpl {
     Magisk,
 }
 
-/// A thread-safe, lazily initialized static variable holding the detected `RootImpl`.
-static ROOT_IMPL: OnceLock<RootImpl> = OnceLock::new();
-
-/// Probes the system to detect which root solution is active.
-///
-/// This function should only be called once. `get()` handles this logic automatically.
-fn detect_root() -> RootImpl {
-    let apatch_version = apatch::detect_version();
-    let ksu_version = kernelsu::detect_version();
-    let magisk_version = magisk::detect_version();
-
-    let detections = [
-        apatch_version.is_some(),
-        ksu_version.is_some(),
-        magisk_version.is_some(),
-    ];
-    let detection_count = detections.iter().filter(|&&x| x).count();
-
-    if detection_count > 1 {
-        return RootImpl::Multiple;
-    }
-
-    if let Some(version) = apatch_version {
-        return match version {
-            apatch::Version::Supported => RootImpl::APatch,
-            apatch::Version::TooOld => RootImpl::TooOld,
-        };
-    }
-    if let Some(version) = ksu_version {
-        return match version {
-            kernelsu::Version::Supported => RootImpl::KernelSU,
-            kernelsu::Version::TooOld => RootImpl::TooOld,
-        };
-    }
-    if let Some(version) = magisk_version {
-        return match version {
-            magisk::Version::Supported => RootImpl::Magisk,
-            magisk::Version::TooOld => RootImpl::TooOld,
-        };
-    }
-
-    RootImpl::None
+#[derive(Clone, Copy)]
+enum VersionStatus {
+    Supported,
+    TooOld,
 }
 
-/// Performs the root detection and caches the result.
-/// This must be called once near startup before any other functions in this module are used.
+impl VersionStatus {
+    fn from_minimum(version: i32, minimum: i32) -> Self {
+        if version >= minimum {
+            Self::Supported
+        } else {
+            Self::TooOld
+        }
+    }
+}
+
+static ROOT_IMPL: OnceLock<RootImpl> = OnceLock::new();
+
+fn select_root(versions: [(RootImpl, Option<VersionStatus>); 3]) -> RootImpl {
+    let mut detected = versions.into_iter().filter_map(|(implementation, version)| {
+        version.map(|status| match status {
+            VersionStatus::Supported => implementation,
+            VersionStatus::TooOld => RootImpl::TooOld,
+        })
+    });
+    match (detected.next(), detected.next()) {
+        (None, _) => RootImpl::None,
+        (Some(only), None) => only,
+        (Some(_), Some(_)) => RootImpl::Multiple,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use VersionStatus::{Supported, TooOld};
+
+    #[test]
+    fn minimum_is_inclusive() {
+        assert!(matches!(VersionStatus::from_minimum(9, 10), TooOld));
+        assert!(matches!(VersionStatus::from_minimum(10, 10), Supported));
+        assert!(matches!(VersionStatus::from_minimum(11, 10), Supported));
+    }
+
+    #[test]
+    fn selection_covers_all_version_combinations() {
+        let states = [None, Some(Supported), Some(TooOld)];
+        for a in states {
+            for k in states {
+                for m in states {
+                    let expected = match (a, k, m) {
+                        (None, None, None) => RootImpl::None,
+                        (Some(Supported), None, None) => RootImpl::APatch,
+                        (None, Some(Supported), None) => RootImpl::KernelSU,
+                        (None, None, Some(Supported)) => RootImpl::Magisk,
+                        (Some(TooOld), None, None)
+                        | (None, Some(TooOld), None)
+                        | (None, None, Some(TooOld)) => RootImpl::TooOld,
+                        _ => RootImpl::Multiple,
+                    };
+                    let actual = select_root([
+                        (RootImpl::APatch, a),
+                        (RootImpl::KernelSU, k),
+                        (RootImpl::Magisk, m),
+                    ]);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+}
+
+fn detect_root() -> RootImpl {
+    select_root([
+        (RootImpl::APatch, apatch::detect_version()),
+        (RootImpl::KernelSU, kernelsu::detect_version()),
+        (RootImpl::Magisk, magisk::detect_version()),
+    ])
+}
+
+/// Performs and caches root detection before the runtime starts.
 pub fn setup() {
-    ROOT_IMPL
-        .set(detect_root())
-        .expect("setup() should only be called once");
+    ROOT_IMPL.get_or_init(detect_root);
 }
 
 /// Returns a reference to the detected root implementation.

@@ -10,28 +10,25 @@
 //!   and managing companion processes.
 
 use crate::constants::{DaemonCapabilities, DaemonSocketAction, ProcessFlags, ZKSU_VERSION};
+use crate::ipc::{MAX_FDS_PER_MESSAGE, UnixStreamExt, is_socket_alive, send_fds};
 use crate::mount::{MountNamespace, MountNamespaceManager};
 use crate::mount_guard::{self, CleanupPolicy};
-use crate::utils::{self, UnixStreamExt};
+use crate::request_stats::{RequestStats, RequestStatsSnapshot};
+use crate::snapshot::{ModuleIdentity, SourceStamp, matches_snapshot};
+use crate::utils;
 use crate::{constants, lp_select, root_impl};
 use anyhow::{Context as AnyhowContext, Result, bail};
 use log::{debug, error, info, trace, warn};
-use passfd::FdPassingExt;
-use rustix::io::Errno;
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use std::fs;
-use std::io::{Error, IoSlice, Seek, SeekFrom};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
+use std::io::{Error, ErrorKind, Seek, SeekFrom, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process::{Child, Command},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::{self, SyncSender, TrySendError},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -56,54 +53,6 @@ struct RequestQueue {
     sender: SyncSender<Request>,
 }
 
-#[derive(Clone)]
-struct RequestStats {
-    queued: Arc<AtomicU64>,
-    dequeued: Arc<AtomicU64>,
-    rejected: Arc<AtomicU64>,
-    wait_ms_total: Arc<AtomicU64>,
-    wait_ms_max: Arc<AtomicU64>,
-}
-
-impl RequestStats {
-    fn new() -> Self {
-        Self {
-            queued: Arc::new(AtomicU64::new(0)),
-            dequeued: Arc::new(AtomicU64::new(0)),
-            rejected: Arc::new(AtomicU64::new(0)),
-            wait_ms_total: Arc::new(AtomicU64::new(0)),
-            wait_ms_max: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
-        (
-            self.queued.load(Ordering::Relaxed),
-            self.dequeued.load(Ordering::Relaxed),
-            self.rejected.load(Ordering::Relaxed),
-            self.wait_ms_total.load(Ordering::Relaxed),
-            self.wait_ms_max.load(Ordering::Relaxed),
-        )
-    }
-
-    fn record_wait_ms(&self, wait_ms: u64) {
-        self.wait_ms_total.fetch_add(wait_ms, Ordering::Relaxed);
-        let mut current = self.wait_ms_max.load(Ordering::Relaxed);
-        while wait_ms > current {
-            match self.wait_ms_max.compare_exchange_weak(
-                current,
-                wait_ms,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-        self.dequeued.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 impl RequestQueue {
     fn enqueue(&self, request: Request) -> Result<(), TrySendError<Request>> {
         self.sender.try_send(request)
@@ -112,29 +61,55 @@ impl RequestQueue {
 
 /// Represents a loaded Zygisk module.
 struct Module {
-    name: String,
+    identity: ModuleIdentity,
     lib_fd: OwnedFd,
-    /// Identity of the source library, so a rescan can tell "same module set" from
-    /// "same files": replacing the snapshot drops every companion socket below it.
-    source_stamp: SourceStamp,
     /// A handle to the module's companion process socket, if it exists and is running.
     companion: Mutex<Option<UnixStream>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct SourceStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
+impl Module {
+    fn name(&self) -> &str {
+        self.identity.name()
+    }
+}
+
+struct ModuleNames<'a>(&'a [Module]);
+
+impl std::fmt::Debug for ModuleNames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(Module::name))
+            .finish()
+    }
 }
 
 struct LibrarySnapshot {
     fd: OwnedFd,
     source_stamp: SourceStamp,
+}
+
+struct ModuleSnapshot {
+    modules: Vec<Module>,
+    batch_header: Vec<u8>,
+}
+
+impl ModuleSnapshot {
+    fn new(modules: Vec<Module>) -> Self {
+        // The batch protocol sends all names before the ancillary FD records.
+        let name_bytes: usize = modules.iter().map(|module| module.name().len()).sum();
+        let mut batch_header =
+            Vec::with_capacity(size_of::<usize>() * (1 + modules.len()) + name_bytes);
+        batch_header.extend_from_slice(&modules.len().to_ne_bytes());
+        for module in &modules {
+            let name = module.name().as_bytes();
+            batch_header.extend_from_slice(&name.len().to_ne_bytes());
+            batch_header.extend_from_slice(name);
+        }
+        Self {
+            modules,
+            batch_header,
+        }
+    }
 }
 
 /// The shared context for the daemon, containing all loaded modules and a mount namespace manager
@@ -144,14 +119,13 @@ struct AppContext {
     /// The daemon outlives module promotions and whole root sessions, so the set it serves
     /// has to be replaceable: an `Arc` per request keeps in-flight work on the set it
     /// started with, and retiring a snapshot drops its companions with it.
-    modules: RwLock<Arc<Vec<Module>>>,
-    /// Whether a module's `disable` flag counts. Carried by the `RefreshModules` request
-    /// that asked for it, and kept for the rescans the daemon does on its own.
-    ignore_disable: AtomicBool,
+    modules: RwLock<Arc<ModuleSnapshot>>,
     mount_manager: Arc<MountNamespaceManager>,
     mount_guard_policy: CleanupPolicy,
     zygote_generation: AtomicU64,
     request_stats: RequestStats,
+    status_changed: SyncSender<()>,
+    controller_socket: String,
     /// Companions spawned and not yet waited for. A companion is a child of a daemon
     /// that never exits, so one that exits stays a zombie until `reap_companions` runs.
     pending_companions: Mutex<Vec<Child>>,
@@ -160,7 +134,7 @@ struct AppContext {
 impl AppContext {
     /// Takes a reference to the current snapshot. Held only long enough to clone the
     /// `Arc`, so a refresh is never blocked by a slow reader.
-    fn modules(&self) -> Arc<Vec<Module>> {
+    fn modules(&self) -> Arc<ModuleSnapshot> {
         Arc::clone(&self.modules.read().unwrap())
     }
 
@@ -183,73 +157,79 @@ impl AppContext {
             });
     }
 
-    /// Rescans the module directory on the terms the request carries, which hold for the
-    /// rescans that follow until another request changes them.
-    fn refresh_modules(&self, ignore_disable: bool) -> Result<usize> {
-        self.ignore_disable.store(ignore_disable, Ordering::Relaxed);
-        self.rescan_modules()
-    }
-
     /// Rescans for a refresh the daemon decides on by itself, such as a zygote restart.
     ///
     /// The new snapshot is built completely before anything is published, so a scan that
     /// fails leaves the daemon serving the previous set rather than an empty or partial
     /// one. Returns the number of modules now live.
-    fn rescan_modules(&self) -> Result<usize> {
-        let ignore_disable = self.ignore_disable.load(Ordering::Relaxed);
+    fn rescan_modules(&self, ignore_disable: bool) -> Result<usize> {
         let modules =
             load_modules(ignore_disable).context("Failed to rescan the module directory")?;
         let count = modules.len();
-        let names: Vec<_> = modules.iter().map(|m| m.name.clone()).collect();
 
         // A refresh triggered by the service-stage rearm runs while a companion may be
         // starting for system_server. Replacing an identical snapshot would close that
         // companion's daemon socket underneath it, which is exactly what LSPosed sees as
         // "Failed to receive client FD". Keep the live snapshot when no module file moved.
         let current = self.modules();
-        let unchanged = current.len() == modules.len()
-            && current.iter().all(|old| {
-                modules
-                    .iter()
-                    .any(|new| new.name == old.name && new.source_stamp == old.source_stamp)
-            });
-        if unchanged {
+        if matches_snapshot(&current.modules, &modules, |module| &module.identity) {
             self.reap_companions();
-            info!("Module snapshot unchanged: {} module(s) {:?}", count, names);
+            info!(
+                "Module snapshot unchanged: {count} module(s) {:?}",
+                ModuleNames(&modules)
+            );
             return Ok(count);
         }
 
-        // The status readout is written from what the daemon reports, so a refreshed set
-        // has to be reported again or the module list the user sees keeps naming the one
-        // the daemon served at startup.
-        if let Err(e) = send_startup_info(&modules, &self.request_stats) {
-            warn!("Failed to report the refreshed module list: {:?}", e);
-        }
-        // The previous snapshot is dropped once the last in-flight reader releases it,
-        // which closes its library memfds and its companion sockets. A companion whose
-        // socket is closed has no remaining caller, so it exits on its own.
-        *self.modules.write().unwrap() = Arc::new(modules);
+        let modules = Arc::new(ModuleSnapshot::new(modules));
+        *self.modules.write().unwrap() = Arc::clone(&modules);
         self.reap_companions();
         // The module set decides which mounts exist, so a view captured from the old set
         // no longer matches this one. It is kept and marked stale rather than dropped:
         // readers stay on an isolated view until a capture for the new set replaces it,
         // instead of falling back to the platform view that carries the module mounts.
         self.mount_manager.mark_stale(MountNamespace::Clean);
-        info!("Module snapshot refreshed: {} module(s) {:?}", count, names);
+        // Only a new module list needs to wake the status reporter immediately.
+        let _ = self.status_changed.try_send(());
+        info!(
+            "Module snapshot refreshed: {count} module(s) {:?}",
+            ModuleNames(&modules.modules)
+        );
         Ok(count)
     }
 }
 
-// Global paths, initialized once at startup.
-static TMP_PATH: OnceLock<String> = OnceLock::new();
-static CONTROLLER_SOCKET: OnceLock<String> = OnceLock::new();
-static DAEMON_SOCKET_PATH: OnceLock<String> = OnceLock::new();
+struct DaemonPaths {
+    controller_socket: String,
+    daemon_socket: String,
+}
+
+impl DaemonPaths {
+    fn resolve(workdir: Option<&str>) -> Result<Self> {
+        let workdir = match workdir {
+            Some(path) => path.to_owned(),
+            None => std::env::var("TMP_PATH").context("TMP_PATH environment variable not set")?,
+        };
+        if workdir.is_empty() {
+            bail!("daemon work directory is empty");
+        }
+        Ok(Self {
+            controller_socket: format!("{workdir}/init_monitor"),
+            daemon_socket: format!("{workdir}/{}", lp_select!("cp32.sock", "cp64.sock")),
+        })
+    }
+}
+
+/// Actions on the accept thread share this state and run in acceptance order.
+struct ControlState {
+    ignore_disable: bool,
+}
 
 /// The main function for the zygiskd daemon.
 pub fn main(tmp_path: Option<&str>) -> Result<()> {
     info!("daemon starting, NeoZygisk {}", ZKSU_VERSION);
 
-    initialize_globals(tmp_path)?;
+    let paths = DaemonPaths::resolve(tmp_path)?;
     // Lenient at startup where a refresh is strict: the daemon serves the heartbeat, the
     // process flags and the mount namespaces too, and all of those are worth having even
     // when the module set could not be read. A later `RefreshModules` can still pick it up.
@@ -262,27 +242,44 @@ pub fn main(tmp_path: Option<&str>) -> Result<()> {
     let mount_guard_policy = CleanupPolicy::load();
     let mount_guard = mount_guard::evaluate(mount_guard_policy);
     info!("mount guard: {}", mount_guard.summary());
-    let request_stats = RequestStats::new();
-    send_startup_info(&modules, &request_stats)?;
+    let request_stats = RequestStats::default();
+    let (status_changed, changes) = mpsc::sync_channel(1);
+    let mut report = StatusReport::new(root_impl::get(), &modules);
+    report.send(&paths.controller_socket, request_stats.snapshot())?;
     let context = Arc::new(AppContext {
-        modules: RwLock::new(Arc::new(modules)),
-        ignore_disable: AtomicBool::new(false),
+        modules: RwLock::new(Arc::new(ModuleSnapshot::new(modules))),
         mount_manager,
         mount_guard_policy,
         zygote_generation: AtomicU64::new(0),
-        request_stats: request_stats.clone(),
+        request_stats,
+        status_changed,
+        controller_socket: paths.controller_socket,
         pending_companions: Mutex::new(Vec::new()),
     });
-    let listener = create_daemon_socket()?;
-    let requests = start_request_workers(&context, &request_stats)?;
-    start_stats_reporter(&context);
+    let listener = create_daemon_socket(&paths.daemon_socket)?;
+    let mut control = ControlState {
+        ignore_disable: false,
+    };
+    let requests = start_request_workers(&context)?;
+    start_stats_reporter(&context, changes, report).context("failed to start status reporter")?;
 
-    info!("Daemon listening on {}", DAEMON_SOCKET_PATH.get().unwrap());
+    info!("Daemon listening on {}", paths.daemon_socket);
 
     // Main event loop: accept and handle incoming connections.
     for stream in listener.incoming() {
-        let stream = stream.context("Failed to accept incoming connection")?;
-        if let Err(e) = handle_connection(stream, &context, &requests) {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e).context("Failed to accept incoming connection"),
+        };
+        if let Err(e) = handle_connection(stream, &context, &requests, &mut control) {
             warn!("Error handling connection: {}", e);
         }
     }
@@ -297,24 +294,20 @@ fn request_worker_count() -> usize {
         .clamp(REQUEST_WORKERS_MIN, REQUEST_WORKERS_MAX)
 }
 
-fn start_request_workers(
-    context: &Arc<AppContext>,
-    stats: &RequestStats,
-) -> Result<RequestQueue> {
+fn start_request_workers(context: &Arc<AppContext>) -> Result<RequestQueue> {
     let (sender, receiver) = mpsc::sync_channel::<Request>(REQUEST_QUEUE_SIZE);
     let receiver = Arc::new(Mutex::new(receiver));
     let worker_count = request_worker_count();
     for index in 0..worker_count {
         let receiver = Arc::clone(&receiver);
         let context = Arc::clone(context);
-        let stats = stats.clone();
         thread::Builder::new()
             .name(format!("zygiskd-ipc-{index}"))
             .spawn(move || {
                 loop {
                     let request = receiver.lock().unwrap().recv();
                     let Ok(request) = request else { break };
-                    stats.record_wait_ms(request.enqueued_at.elapsed().as_millis() as u64);
+                    context.request_stats.record_wait(request.enqueued_at.elapsed());
                     run_request(request, &context);
                 }
             })?;
@@ -324,54 +317,66 @@ fn start_request_workers(
     })
 }
 
-fn start_stats_reporter(context: &Arc<AppContext>) {
-    let context = Arc::clone(context);
-    if let Err(e) = thread::Builder::new()
-        .name("zygiskd-stats".to_owned())
+fn start_stats_reporter(
+    context: &Arc<AppContext>,
+    changes: mpsc::Receiver<()>,
+    mut report: StatusReport,
+) -> std::io::Result<()> {
+    let mut published_modules = Arc::downgrade(&context.modules());
+    let context = Arc::downgrade(context);
+    thread::Builder::new()
+        .name("zygiskd-stats".into())
         .spawn(move || {
-            let mut last = context.request_stats.snapshot();
-            let mut last_report = Instant::now();
+            const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
             let mut failed_warned = false;
             loop {
-                thread::sleep(Duration::from_secs(5));
-                let current = context.request_stats.snapshot();
-                if current == last {
-                    continue;
+                // Per-request counters are sampled on a timer. Module publication
+                // has its own wakeup because the controller needs the new list promptly.
+                if changes.recv_timeout(SAMPLE_INTERVAL)
+                    == Err(mpsc::RecvTimeoutError::Disconnected)
+                {
+                    break;
                 }
-                let last_queue_len = last.0.saturating_sub(last.1);
-                let queue_len = current.0.saturating_sub(current.1);
-                let urgent = current.2 != last.2
-                    || (queue_len >= 4) != (last_queue_len >= 4)
-                    || current.4.saturating_sub(last.4) >= 50;
-                if !urgent && last_report.elapsed() < Duration::from_secs(30) {
-                    continue;
-                }
+
+                let Some(context) = context.upgrade() else {
+                    break;
+                };
                 let modules = context.modules();
-                match send_startup_info(&modules, &context.request_stats) {
+                if !published_modules.ptr_eq(&Arc::downgrade(&modules)) {
+                    report = StatusReport::new(root_impl::get(), &modules.modules);
+                    published_modules = Arc::downgrade(&modules);
+                }
+                let current = context.request_stats.snapshot();
+                let interval = match report.last {
+                    None => Duration::ZERO,
+                    Some(last) if current == last => continue,
+                    Some(last) if current.urgent_since(last) => SAMPLE_INTERVAL,
+                    Some(_) => Duration::from_secs(30),
+                };
+                if report.sent_at.elapsed() < interval {
+                    continue;
+                }
+                match report.send(&context.controller_socket, current) {
                     Ok(()) => {
-                        last = current;
-                        last_report = Instant::now();
                         failed_warned = false;
                     }
                     Err(e) => {
                         if !failed_warned {
-                            warn!("Failed to report worker stats: {e:#}");
+                            warn!("Failed to publish daemon status: {e:#}");
                             failed_warned = true;
                         }
                     }
                 }
             }
-        })
-    {
-        warn!("Failed to spawn stats reporter thread: {e:#}");
-    }
+        })?;
+    Ok(())
 }
 
-/// Handles a single incoming connection from Zygisk.
 fn handle_connection(
     mut stream: UnixStream,
     context: &Arc<AppContext>,
     requests: &RequestQueue,
+    control: &mut ControlState,
 ) -> Result<()> {
     // Only root and system may talk to the daemon: zygote (uid 0) throughout injection and
     // the pre-specialization window, a late-injected system_server (uid 1000), and the root
@@ -410,7 +415,10 @@ fn handle_connection(
 
     stream.set_read_timeout(Some(REQUEST_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(REQUEST_IO_TIMEOUT))?;
-    let action = stream.read_u8()?;
+    let header_start = Instant::now();
+    let header = stream.read_u8();
+    context.request_stats.record_header(header_start.elapsed(), header.is_err());
+    let action = header?;
     let action = DaemonSocketAction::try_from(action)
         .with_context(|| format!("Invalid daemon action code: {}", action))?;
     trace!("New daemon action: {:?}", action);
@@ -458,7 +466,7 @@ fn handle_connection(
             msg.extend_from_slice(&constants::ZYGOTE_INJECTED.to_le_bytes());
             msg.extend_from_slice(&(peer_pid.to_le_bytes().len() as u32).to_le_bytes());
             msg.extend_from_slice(&peer_pid.to_le_bytes());
-            utils::unix_datagram_sendto(CONTROLLER_SOCKET.get().unwrap(), &msg)?;
+            utils::unix_datagram_sendto(&context.controller_socket, &msg)?;
         }
         DaemonSocketAction::ZygoteRestart => {
             info!("Zygote restarted, dropping companions and rescanning modules.");
@@ -471,7 +479,7 @@ fn handle_connection(
             // Drop any idle companions immediately without blocking the accept thread on
             // an in-flight spawn_companion(); in-flight spawns observe the bumped
             // generation and discard their socket on completion.
-            for module in context.modules().iter() {
+            for module in &context.modules().modules {
                 if let Ok(mut companion) = module.companion.try_lock() {
                     companion.take();
                 }
@@ -485,14 +493,14 @@ fn handle_connection(
             // It is also the only safe point to swap the set: a module handle is an index
             // into the list its process read at startup, and a zygote restart takes
             // system_server and every app holding one down with it.
-            if let Err(e) = context.rescan_modules() {
+            if let Err(e) = context.rescan_modules(control.ignore_disable) {
                 warn!("Serving the previous module snapshot: {:?}", e);
             }
         }
         DaemonSocketAction::RefreshModules => {
-            let ignore_disable = stream.read_u8()? != 0;
+            control.ignore_disable = stream.read_u8()? != 0;
             // Synchronous: the rearm path waits for this before injecting anything.
-            let ok = match context.refresh_modules(ignore_disable) {
+            let ok = match context.rescan_modules(control.ignore_disable) {
                 Ok(_) => 1u8,
                 Err(e) => {
                     warn!("Failed to refresh the module snapshot: {:?}", e);
@@ -544,17 +552,15 @@ fn handle_connection(
 
 fn enqueue_request(queue: &RequestQueue, stats: &RequestStats, request: Request) -> Result<()> {
     let action = request.action;
-    stats.queued.fetch_add(1, Ordering::Relaxed);
+    stats.reserve();
     match queue.enqueue(request) {
         Ok(()) => Ok(()),
         Err(TrySendError::Full(_)) => {
-            stats.queued.fetch_sub(1, Ordering::Relaxed);
-            stats.rejected.fetch_add(1, Ordering::Relaxed);
+            stats.reject();
             bail!("IPC queue full for {action:?}")
         }
         Err(TrySendError::Disconnected(_)) => {
-            stats.queued.fetch_sub(1, Ordering::Relaxed);
-            stats.rejected.fetch_add(1, Ordering::Relaxed);
+            stats.reject();
             bail!("IPC workers stopped for {action:?}")
         }
     }
@@ -589,15 +595,18 @@ fn run_request(
 ) {
     let result = match action {
         DaemonSocketAction::GetProcessFlags => handle_get_process_flags(&mut stream),
-        DaemonSocketAction::CacheMountNamespace => {
-            handle_cache_mount_namespace(&mut stream, context)
+        DaemonSocketAction::ReadModules => {
+            handle_read_modules(&mut stream, &module_snapshot(context).modules)
         }
-        DaemonSocketAction::ReadModules => handle_read_modules(&mut stream, context),
-        DaemonSocketAction::ReadModulesBatch => handle_read_modules_batch(&mut stream, context),
+        DaemonSocketAction::ReadModulesBatch => {
+            handle_read_modules_batch(&mut stream, &module_snapshot(context))
+        }
         DaemonSocketAction::UpdateMountNamespace => {
-            handle_update_mount_namespace(&mut stream, context)
+            handle_update_mount_namespace(&mut stream, &context.mount_manager, context.mount_guard_policy)
         }
-        DaemonSocketAction::GetModuleDir => handle_get_module_dir(&mut stream, context),
+        DaemonSocketAction::GetModuleDir => stream
+            .read_usize()
+            .and_then(|index| handle_get_module_dir(&stream, &context.modules().modules, index)),
         DaemonSocketAction::RequestCompanionSocket => {
             handle_request_companion_socket(&mut stream, context)
         }
@@ -611,85 +620,63 @@ fn run_request(
     }
 }
 
-/// Initializes global path variables from the daemon work directory.
-fn initialize_globals(tmp_path: Option<&str>) -> Result<()> {
-    let tmp_path = match tmp_path {
-        // The normal path: the loader passes the work directory via `--workdir`.
-        Some(path) if !path.is_empty() => path.to_owned(),
-        Some(_) => bail!("TMP_PATH daemon argument is empty"),
-        // Escape hatch for manual invocation without `--workdir`.
-        None => std::env::var("TMP_PATH").context("TMP_PATH environment variable not set")?,
-    };
-    TMP_PATH.set(tmp_path).unwrap();
-
-    CONTROLLER_SOCKET
-        .set(format!("{}/init_monitor", TMP_PATH.get().unwrap()))
-        .unwrap();
-    DAEMON_SOCKET_PATH
-        .set(format!(
-            "{}/{}",
-            TMP_PATH.get().unwrap(),
-            lp_select!("cp32.sock", "cp64.sock")
-        ))
-        .unwrap();
-    Ok(())
+struct StatusReport {
+    kind: i32,
+    message: Vec<u8>,
+    prefix_end: usize,
+    last: Option<RequestStatsSnapshot>,
+    sent_at: Instant,
 }
 
-/// Sends initial status information to the controller.
-fn send_startup_info(modules: &[Module], request_stats: &RequestStats) -> Result<()> {
-    let mut msg = Vec::<u8>::new();
-    let (queued, dequeued, rejected, wait_ms_total, wait_ms_max) = request_stats.snapshot();
-    let queue_len = queued.saturating_sub(dequeued);
-    let worker_emoji = if rejected > 0 { "⚠️" } else { "😋" };
-    let info = match root_impl::get() {
-        root_impl::RootImpl::APatch
-        | root_impl::RootImpl::KernelSU
-        | root_impl::RootImpl::Magisk => {
-            msg.extend_from_slice(&constants::DAEMON_SET_INFO.to_le_bytes());
-            let module_names: Vec<_> = modules
-                .iter()
-                .map(|m| format!("😋 {}", m.name))
-                .collect();
-            // Indented one level, to stand as its own block in the status readout, with
-            // module names one level deeper again under their count.
-            if !module_names.is_empty() {
-                format!(
-                    "\tRoot: 😋 {:?}\n\tModules ({}):\n\t\t{}\n\tWorkers: {} queued={} dequeued={} queue_len={} rejected={} wait_ms={} wait_max_ms={}",
-                    root_impl::get(),
-                    modules.len(),
-                    module_names.join("\n\t\t"),
-                    worker_emoji,
-                    queued,
-                    dequeued,
-                    queue_len,
-                    rejected,
-                    wait_ms_total,
-                    wait_ms_max,
-                )
-            } else {
-                format!(
-                    "\tRoot: 😋 {:?}\n\tWorkers: {} queued={} dequeued={} queue_len={} rejected={} wait_ms={} wait_max_ms={}",
-                    root_impl::get(),
-                    worker_emoji,
-                    queued,
-                    dequeued,
-                    queue_len,
-                    rejected,
-                    wait_ms_total,
-                    wait_ms_max,
-                )
+impl StatusReport {
+    fn new(root: &root_impl::RootImpl, modules: &[Module]) -> Self {
+        use std::fmt::Write;
+        let (kind, prefix) = match root {
+            root_impl::RootImpl::APatch
+            | root_impl::RootImpl::KernelSU
+            | root_impl::RootImpl::Magisk => {
+                let mut prefix = format!("\tRoot: 😋 {root:?}\n");
+                if !modules.is_empty() {
+                    writeln!(prefix, "\tModules ({}):", modules.len()).unwrap();
+                    for module in modules {
+                        writeln!(prefix, "\t\t😋 {}", module.name()).unwrap();
+                    }
+                }
+                (constants::DAEMON_SET_INFO, prefix)
             }
+            _ => (
+                constants::DAEMON_SET_ERROR_INFO,
+                format!("\t\t❌ Invalid root implementation: {root:?}"),
+            ),
+        };
+        let mut message = Vec::with_capacity(8 + prefix.len() + 192);
+        message.extend_from_slice(&kind.to_le_bytes());
+        message.extend_from_slice(&[0; 4]);
+        message.extend_from_slice(prefix.as_bytes());
+        Self {
+            kind,
+            prefix_end: message.len(),
+            message,
+            last: None,
+            sent_at: Instant::now(),
         }
-        _ => {
-            msg.extend_from_slice(&constants::DAEMON_SET_ERROR_INFO.to_le_bytes());
-            format!("\t\t❌ Invalid root implementation: {:?}", root_impl::get())
+    }
+
+    fn send(&mut self, controller_socket: &str, current: RequestStatsSnapshot) -> Result<()> {
+        let msg = &mut self.message;
+        msg.truncate(self.prefix_end);
+        if self.kind == constants::DAEMON_SET_INFO {
+            write!(msg, "{current}")?;
         }
-    };
-    msg.extend_from_slice(&(info.len() as u32 + 1).to_le_bytes());
-    msg.extend_from_slice(info.as_bytes());
-    msg.push(0); // Null terminator
-    utils::unix_datagram_sendto(CONTROLLER_SOCKET.get().unwrap(), &msg)
-        .context("Failed to send startup info to controller")
+        msg.push(0);
+        let length = (msg.len() - 8) as u32;
+        msg[4..8].copy_from_slice(&length.to_le_bytes());
+        utils::unix_datagram_sendto(controller_socket, msg)
+            .context("Failed to send startup info to controller")?;
+        self.last = Some(current);
+        self.sent_at = Instant::now();
+        Ok(())
+    }
 }
 
 /// Detects the device architecture.
@@ -730,23 +717,29 @@ fn load_modules(ignore_disable: bool) -> Result<Vec<Module>> {
         }
     };
 
-    for entry in dir.flatten() {
-        let name = entry.file_name().into_string().unwrap_or_default();
+    for entry in dir {
+        let entry = entry.context("failed to read module directory entry")?;
         let so_path = entry.path().join(format!("zygisk/{arch}.so"));
-        if !so_path.exists() {
+        if !so_path.try_exists()? {
             continue;
         }
-        if !ignore_disable && entry.path().join("disable").exists() {
+        if !ignore_disable && entry.path().join("disable").try_exists()? {
             continue;
         }
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(name) => {
+                warn!("Skipping module with invalid directory name: {name:?}");
+                continue;
+            }
+        };
 
         info!("Loading module `{}`...", name);
         match create_library_fd(&so_path) {
             Ok(snapshot) => {
                 modules.push(Module {
-                    name,
+                    identity: ModuleIdentity::new(name, snapshot.source_stamp),
                     lib_fd: snapshot.fd,
-                    source_stamp: snapshot.source_stamp,
                     companion: Mutex::new(None),
                 });
             }
@@ -759,30 +752,18 @@ fn load_modules(ignore_disable: bool) -> Result<Vec<Module>> {
     Ok(modules)
 }
 
-fn source_stamp(metadata: &fs::Metadata) -> SourceStamp {
-    SourceStamp {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-        len: metadata.len(),
-        mtime: metadata.mtime(),
-        mtime_nsec: metadata.mtime_nsec(),
-        ctime: metadata.ctime(),
-        ctime_nsec: metadata.ctime_nsec(),
-    }
-}
-
 /// Creates a sealed, read-only memfd containing one coherent version of the module library.
 /// This is a security measure to prevent the library from being tampered with after loading.
 fn create_library_fd(so_path: &Path) -> Result<LibrarySnapshot> {
     for _ in 0..2 {
         let file = fs::File::open(so_path)?;
-        let before = source_stamp(&file.metadata()?);
+        let before = SourceStamp::from(&file.metadata()?);
         let opts = memfd::MemfdOptions::default().allow_sealing(true);
         let memfd = opts.create("zygisk-module")?;
 
-        copy_library(&file, &memfd, before.len)?;
+        copy_library(&file, &memfd, before.len())?;
 
-        let after = source_stamp(&file.metadata()?);
+        let after = SourceStamp::from(&file.metadata()?);
         if before != after {
             warn!(
                 "Module library changed while it was copied: {}",
@@ -860,15 +841,20 @@ fn copy_library(file: &fs::File, memfd: &memfd::Memfd, len: u64) -> Result<()> {
 }
 
 /// Creates and binds the main daemon Unix socket.
-fn create_daemon_socket() -> Result<UnixListener> {
+fn create_daemon_socket(path: &str) -> Result<UnixListener> {
     utils::set_socket_create_context("u:r:zygote:s0")?;
-    let listener = utils::unix_listener_from_path(DAEMON_SOCKET_PATH.get().unwrap())?;
-    Ok(listener)
+    utils::unix_listener_from_path(path)
 }
 
 /// Spawns a companion process for a module: this binary re-executed as
 /// `companion <fd>`, holding one end of a socket pair.
-fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Option<UnixStream>> {
+fn spawn_companion(
+    context: &AppContext,
+    name: &str,
+    lib_fd: std::os::fd::BorrowedFd<'_>,
+) -> Result<Option<UnixStream>> {
+    use std::os::unix::process::CommandExt;
+
     let (mut daemon_sock, companion_sock) = UnixStream::pair()?;
 
     let self_exe = std::env::current_exe().context("Cannot resolve current daemon executable")?;
@@ -904,7 +890,7 @@ fn spawn_companion(context: &AppContext, name: &str, lib_fd: RawFd) -> Result<Op
 
     let init_reply = (|| -> Result<u8> {
         daemon_sock.write_string(name)?;
-        daemon_sock.send_fd(lib_fd)?;
+        send_fds(&daemon_sock, &[lib_fd])?;
         daemon_sock.read_u8()
     })();
 
@@ -1042,29 +1028,30 @@ fn compute_process_flags(uid: i32) -> ProcessFlags {
     flags
 }
 
-fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
+fn handle_update_mount_namespace(
+    stream: &mut UnixStream,
+    manager: &MountNamespaceManager,
+    policy: CleanupPolicy,
+) -> Result<()> {
     let namespace_type = MountNamespace::try_from(stream.read_u8()?)?;
-    if namespace_type == MountNamespace::Clean
-        && mount_guard::evaluate(context.mount_guard_policy).takeover
-    {
+    if namespace_type == MountNamespace::Clean && mount_guard::evaluate(policy).takeover {
         // The loader should have skipped this request. Answer "not available" rather than
         // preserving a stale clean view that no longer matches the module set.
         debug!("kernel mount guard owns cleanup; refusing to send a Clean namespace fd");
         stream.write_u8(0)?;
         return Ok(());
     }
-    if let Some(fd) = context.mount_manager.get_namespace_fd(namespace_type) {
+    if let Some(fd) = manager.get_namespace_fd(namespace_type) {
         // Namespace is already cached, send the FD to the client.
         // SUCCESS: Send Status '1', then the FD.
         stream.write_u8(1)?;
-        stream.send_fd(fd.as_raw_fd())?;
+        send_fds(stream, &[fd.as_fd()])?;
     } else {
         // FAILURE: Send Status '0'.
         // Do NOT send an FD or random u32 bytes, just stop here.
         // Say why: a capture that failed and a capture that never ran both leave the
         // caller on the platform path, and the two need different answers.
-        let reason = context
-            .mount_manager
+        let reason = manager
             .last_failure(namespace_type)
             .unwrap_or_else(|| "no capture has completed yet".to_owned());
         warn!(
@@ -1076,12 +1063,11 @@ fn handle_update_mount_namespace(stream: &mut UnixStream, context: &AppContext) 
     Ok(())
 }
 
-fn handle_read_modules(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
-    let modules = module_snapshot(context);
+fn handle_read_modules(stream: &mut UnixStream, modules: &[Module]) -> Result<()> {
     stream.write_usize(modules.len())?;
-    for module in modules.iter() {
-        stream.write_string(&module.name)?;
-        stream.send_fd(module.lib_fd.as_raw_fd())?;
+    for module in modules {
+        stream.write_string(module.name())?;
+        send_fds(stream, &[module.lib_fd.as_fd()])?;
     }
     Ok(())
 }
@@ -1089,55 +1075,28 @@ fn handle_read_modules(stream: &mut UnixStream, context: &AppContext) -> Result<
 /// One snapshot for the whole reply, so the count written first always matches the number
 /// of entries that follow even if a refresh lands mid-reply. Every injected process comes
 /// through here, which is also what keeps a dead companion from staying a zombie.
-fn module_snapshot(context: &AppContext) -> Arc<Vec<Module>> {
+fn module_snapshot(context: &AppContext) -> Arc<ModuleSnapshot> {
     context.reap_companions();
     context.modules()
 }
 
-fn handle_read_modules_batch(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
-    let modules = module_snapshot(context);
-    stream.write_usize(modules.len())?;
-    for module in modules.iter() {
-        stream.write_string(&module.name)?;
-    }
-    for chunk in modules.chunks(MAX_FDS_PER_MESSAGE) {
+fn handle_read_modules_batch(stream: &mut UnixStream, snapshot: &ModuleSnapshot) -> Result<()> {
+    stream.write_all(&snapshot.batch_header)?;
+    for chunk in snapshot.modules.chunks(MAX_FDS_PER_MESSAGE) {
         let mut fds = [chunk[0].lib_fd.as_fd(); MAX_FDS_PER_MESSAGE];
         for (fd, module) in fds.iter_mut().zip(chunk) {
             *fd = module.lib_fd.as_fd();
         }
-        send_fd_message(stream, &fds[..chunk.len()])?;
+        send_fds(stream, &fds[..chunk.len()])?;
     }
     Ok(())
-}
-
-/// Kernel `SCM_MAX_FD` is 253; stay well below it so one module list never has to be
-/// rejected because it grew. The loader drains one message per chunk in the same order.
-const MAX_FDS_PER_MESSAGE: usize = 64;
-
-fn send_fd_message(stream: &UnixStream, fds: &[BorrowedFd<'_>]) -> Result<()> {
-    // The loader consumes one four-byte payload with each ancillary record.
-    let payload = [0; size_of::<u32>()];
-    let iov = [IoSlice::new(&payload)];
-    let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS_PER_MESSAGE))];
-    let mut control = SendAncillaryBuffer::new(&mut storage);
-    if !control.push(SendAncillaryMessage::ScmRights(fds)) {
-        bail!("Module descriptor message exceeds control buffer");
-    }
-    loop {
-        match sendmsg(stream, &iov, &mut control, SendFlags::NOSIGNAL) {
-            Ok(count) if count == payload.len() => return Ok(()),
-            Ok(count) => bail!("Short module descriptor message ({count} bytes)"),
-            Err(Errno::INTR) => continue,
-            Err(e) => return Err(e).context("Failed to send module library descriptors"),
-        }
-    }
 }
 
 /// Resolves a client-supplied module index against a snapshot.
 ///
 /// The index comes from a previous `ReadModules` reply, so a client holding one from a
 /// retired snapshot can present an index this one no longer has.
-fn module_at(modules: &Arc<Vec<Module>>, index: usize) -> Result<&Module> {
+fn module_at(modules: &[Module], index: usize) -> Result<&Module> {
     modules
         .get(index)
         .with_context(|| format!("Module index {} is out of range ({})", index, modules.len()))
@@ -1145,8 +1104,8 @@ fn module_at(modules: &Arc<Vec<Module>>, index: usize) -> Result<&Module> {
 
 fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
     let index = stream.read_usize()?;
-    let modules = context.modules();
-    let module = match module_at(&modules, index) {
+    let snapshot = context.modules();
+    let module = match module_at(&snapshot.modules, index) {
         Ok(module) => module,
         Err(e) => {
             warn!("{}", e);
@@ -1160,10 +1119,10 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
 
     // Check if the existing companion socket is still alive.
     if let Some(sock) = companion.as_ref() {
-        if !utils::is_socket_alive(sock) {
+        if !is_socket_alive(sock) {
             error!(
                 "Companion for module `{}` appears to have crashed.",
-                module.name
+                module.name()
             );
             companion.take();
         }
@@ -1172,26 +1131,26 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
     // If no companion exists, try to spawn one.
     if companion.is_none() {
         let spawn_gen = context.zygote_generation.load(Ordering::Acquire);
-        match spawn_companion(context, &module.name, module.lib_fd.as_raw_fd()) {
+        match spawn_companion(context, module.name(), module.lib_fd.as_fd()) {
             Ok(Some(sock)) => {
                 if context.zygote_generation.load(Ordering::Acquire) != spawn_gen {
                     info!(
                         "Dropping companion spawned across ZygoteRestart for `{}`.",
-                        module.name
+                        module.name()
                     );
                 } else {
-                    trace!("Spawned new companion for `{}`.", module.name);
+                    trace!("Spawned new companion for `{}`.", module.name());
                     *companion = Some(sock);
                 }
             }
             Ok(None) => {
                 warn!(
                     "Module `{}` does not have a companion entry point.",
-                    module.name
+                    module.name()
                 );
             }
             Err(e) => {
-                warn!("Failed to spawn companion for `{}`: {}", module.name, e);
+                warn!("Failed to spawn companion for `{}`: {}", module.name(), e);
             }
         };
     }
@@ -1202,12 +1161,14 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
         // the module protocol, including how long it can wait for application data.
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
-        if let Err(e) = sock.send_fd(stream.as_raw_fd()) {
+        if let Err(e) = send_fds(sock, &[stream.as_fd()]) {
             error!(
                 "Failed to send companion socket FD for module `{}`: {}",
-                module.name, e
+                module.name(),
+                e
             );
             // Inform client of failure.
+            stream.set_write_timeout(Some(REQUEST_IO_TIMEOUT))?;
             stream.write_u8(0)?;
         }
         // If successful, the companion itself will notify the client.
@@ -1218,14 +1179,11 @@ fn handle_request_companion_socket(stream: &mut UnixStream, context: &AppContext
     Ok(())
 }
 
-fn handle_get_module_dir(stream: &mut UnixStream, context: &AppContext) -> Result<()> {
-    let index = stream.read_usize()?;
-    let modules = context.modules();
-    let module = module_at(&modules, index)?;
-    let dir_path = format!("{}/{}", constants::PATH_MODULES_DIR, module.name);
+fn handle_get_module_dir(stream: &UnixStream, modules: &[Module], index: usize) -> Result<()> {
+    let module = module_at(modules, index)?;
+    let dir_path = format!("{}/{}", constants::PATH_MODULES_DIR, module.name());
     let dir = fs::File::open(dir_path)?;
-    stream.send_fd(dir.as_raw_fd())?;
-    Ok(())
+    send_fds(stream, &[dir.as_fd()])
 }
 
 #[cfg(test)]
@@ -1233,15 +1191,17 @@ mod tests {
     use super::*;
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
     use std::io::IoSliceMut;
+    use std::mem::MaybeUninit;
 
     fn context(modules: Vec<Module>) -> AppContext {
         AppContext {
-            modules: RwLock::new(Arc::new(modules)),
-            ignore_disable: AtomicBool::new(false),
+            modules: RwLock::new(Arc::new(ModuleSnapshot::new(modules))),
             mount_manager: Arc::new(MountNamespaceManager::new()),
             mount_guard_policy: CleanupPolicy::Auto,
             zygote_generation: AtomicU64::new(0),
-            request_stats: RequestStats::new(),
+            request_stats: RequestStats::default(),
+            status_changed: mpsc::sync_channel(1).0,
+            controller_socket: String::new(),
             pending_companions: Mutex::new(Vec::new()),
         }
     }
@@ -1249,7 +1209,7 @@ mod tests {
     #[test]
     fn stalled_namespace_request_leaves_another_worker_available() -> Result<()> {
         let context = Arc::new(context(Vec::new()));
-        let requests = start_request_workers(&context, &context.request_stats)?;
+        let requests = start_request_workers(&context)?;
         let (_idle_client, stream) = UnixStream::pair()?;
         stream.set_read_timeout(Some(REQUEST_IO_TIMEOUT))?;
         requests.enqueue(Request {
@@ -1275,8 +1235,10 @@ mod tests {
             .map(|i| -> Result<Module> {
                 let file = fs::File::open("/dev/null")?;
                 Ok(Module {
-                    name: i.to_string(),
-                    source_stamp: source_stamp(&file.metadata()?),
+                    identity: ModuleIdentity::new(
+                        i.to_string(),
+                        SourceStamp::from(&file.metadata()?),
+                    ),
                     lib_fd: file.into(),
                     companion: Mutex::new(None),
                 })
@@ -1285,7 +1247,8 @@ mod tests {
         let (mut client, mut server) = UnixStream::pair()?;
         client.set_read_timeout(Some(REQUEST_IO_TIMEOUT))?;
         let context = context(modules);
-        let sender = thread::spawn(move || handle_read_modules_batch(&mut server, &context));
+        let sender =
+            thread::spawn(move || handle_read_modules_batch(&mut server, &context.modules()));
 
         assert_eq!(client.read_usize()?, MAX_FDS_PER_MESSAGE + 1);
         for i in 0..=MAX_FDS_PER_MESSAGE {

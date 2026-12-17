@@ -80,16 +80,20 @@ mod companion;
 mod constants;
 mod dl;
 mod hide_ipc;
+mod ipc;
 mod kernel_ctl;
 mod mount;
 mod mount_guard;
+mod request_stats;
 mod root_impl;
+mod snapshot;
 mod utils;
 mod zygiskd;
 
 use crate::constants::ZKSU_VERSION;
 use anyhow::Context;
 use log::error;
+use std::process::ExitCode;
 
 /// Initializes the Android logger with a specific tag.
 fn init_android_logger(tag: &str) {
@@ -101,19 +105,20 @@ fn init_android_logger(tag: &str) {
 }
 
 /// Parses command-line arguments and dispatches to the correct logic.
-fn start() {
+fn start() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("companion") => {
             if let Some(fd_str) = args.get(2) {
                 if let Ok(fd) = fd_str.parse() {
-                    companion::entry(fd);
+                    return companion::entry(fd);
                 } else {
                     error!("Companion: Invalid file descriptor provided.");
                 }
             } else {
                 error!("Companion: Missing file descriptor argument.");
             }
+            return ExitCode::FAILURE;
         }
         Some("version") => {
             println!("NeoZygisk daemon {}", ZKSU_VERSION);
@@ -134,28 +139,42 @@ fn start() {
         }
         // Diagnostics: run one real capture and report the resulting view.
         Some("probe-namespace") => {
-            let argument = args.get(2).map(String::as_str);
-            let self_test = argument == Some("--self-test");
-            let pid = argument.and_then(|value| value.parse().ok());
+            let (pid, self_test) = match args.get(2).map(String::as_str) {
+                None => (None, false),
+                Some("--self-test") => (None, true),
+                Some(value) => match value.parse::<i32>() {
+                    Ok(pid) if pid > 0 => (Some(pid), false),
+                    _ => {
+                        error!("Invalid namespace probe PID: {value}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
             if let Err(e) = mount::probe(pid, self_test) {
                 error!("namespace probe failed: {e:#}");
-                std::process::exit(1);
+                return ExitCode::FAILURE;
             }
         }
         _ => {
             // Default mode: the main daemon. It accepts an optional `--workdir <path>`
             // option carrying the work directory; absent that, it falls back to the
-            // TMP_PATH environment variable (see `initialize_globals`).
-            let workdir = args
-                .iter()
-                .position(|arg| arg == "--workdir")
-                .and_then(|i| args.get(i + 1))
-                .map(String::as_str);
+            // TMP_PATH environment variable.
+            let workdir = if let Some(index) = args.iter().position(|arg| arg == "--workdir") {
+                let Some(path) = args.get(index + 1) else {
+                    error!("Missing daemon work directory after --workdir");
+                    return ExitCode::FAILURE;
+                };
+                Some(path.as_str())
+            } else {
+                None
+            };
             if let Err(e) = main_daemon_entry(workdir) {
-                error!("Zygiskd daemon failed: {:?}", e);
+                error!("Zygiskd daemon failed: {e:#}");
+                return ExitCode::FAILURE;
             }
         }
     }
+    ExitCode::SUCCESS
 }
 
 /// The main entry point for the Zygisk daemon.
@@ -177,11 +196,11 @@ fn main_daemon_entry(tmp_path: Option<&str>) -> anyhow::Result<()> {
     zygiskd::main(tmp_path)
 }
 
-fn main() {
+fn main() -> ExitCode {
     // Use the binary name as the log tag.
     let arg0 = std::env::args().next().unwrap_or_default();
     let process_name = arg0.split('/').last().unwrap_or("zygiskd");
     init_android_logger(process_name);
 
-    start();
+    start()
 }

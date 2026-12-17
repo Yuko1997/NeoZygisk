@@ -4,24 +4,20 @@
 //!
 //! This module provides helpers for:
 //! - Interacting with Android properties and SELinux contexts.
-//! - Low-level Unix socket and pipe I/O.
-//! - A trait (`UnixStreamExt`) for simplified socket communication.
+//! - Unix socket setup and labeling.
 
 use anyhow::Result;
 use rustix::fs::XattrFlags;
 use rustix::net::{
-    AddressFamily, SendFlags, SocketAddrUnix, SocketType, bind, connect, listen, sendto, socket,
+    AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType, bind, connect, listen,
+    sendto, socket_with,
 };
 use rustix::thread as rustix_thread;
 use std::ffi::{CString, c_char};
-use std::os::fd::AsRawFd;
+use std::fs;
 use std::os::unix::fs::{PermissionsExt, chown};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::process::Command;
-use std::{
-    fs,
-    io::{Read, Write},
-};
 
 // --- Platform-specific Macros ---
 
@@ -84,7 +80,7 @@ pub fn get_current_attr() -> Result<String> {
 /// Retrieves an Android system property value.
 pub fn get_property(name: &str) -> Result<String> {
     let name = CString::new(name)?;
-    let mut buf = vec![0u8; 92]; // PROP_VALUE_MAX
+    let mut buf = [0u8; 92]; // PROP_VALUE_MAX
     let len = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr() as *mut c_char) };
     if len > 0 {
         Ok(String::from_utf8_lossy(&buf[..len as usize]).to_string())
@@ -93,77 +89,16 @@ pub fn get_property(name: &str) -> Result<String> {
     }
 }
 
-// --- Unix Socket and IPC Extensions ---
-
-/// An extension trait for `UnixStream` to simplify reading and writing common data types.
-pub trait UnixStreamExt {
-    fn read_u8(&mut self) -> Result<u8>;
-    fn read_u32(&mut self) -> Result<u32>;
-    fn read_usize(&mut self) -> Result<usize>;
-    fn read_string(&mut self) -> Result<String>;
-    fn write_u8(&mut self, value: u8) -> Result<()>;
-    fn write_u32(&mut self, value: u32) -> Result<()>;
-    fn write_usize(&mut self, value: usize) -> Result<()>;
-    fn write_string(&mut self, value: &str) -> Result<()>;
-}
-
-impl UnixStreamExt for UnixStream {
-    fn read_u8(&mut self) -> Result<u8> {
-        let mut buf = [0u8; 1];
-        self.read_exact(&mut buf)?;
-        Ok(buf[0])
-    }
-
-    fn read_u32(&mut self) -> Result<u32> {
-        let mut buf = [0u8; 4];
-        self.read_exact(&mut buf)?;
-        Ok(u32::from_ne_bytes(buf))
-    }
-
-    fn read_usize(&mut self) -> Result<usize> {
-        let mut buf = [0u8; std::mem::size_of::<usize>()];
-        self.read_exact(&mut buf)?;
-        Ok(usize::from_ne_bytes(buf))
-    }
-
-    fn read_string(&mut self) -> Result<String> {
-        const MAX_STRING_LEN: usize = 64 * 1024;
-        let len = self.read_usize()?;
-        if len > MAX_STRING_LEN {
-            anyhow::bail!("String length {} exceeds limit {}", len, MAX_STRING_LEN);
-        }
-        let mut buf = vec![0u8; len];
-        self.read_exact(&mut buf)?;
-        Ok(String::from_utf8(buf)?)
-    }
-
-    fn write_u8(&mut self, value: u8) -> Result<()> {
-        self.write_all(&[value])?;
-        Ok(())
-    }
-
-    fn write_u32(&mut self, value: u32) -> Result<()> {
-        self.write_all(&value.to_ne_bytes())?;
-        Ok(())
-    }
-
-    fn write_usize(&mut self, value: usize) -> Result<()> {
-        self.write_all(&value.to_ne_bytes())?;
-        Ok(())
-    }
-
-    fn write_string(&mut self, value: &str) -> Result<()> {
-        self.write_usize(value.len())?;
-        self.write_all(value.as_bytes())?;
-        Ok(())
-    }
-}
-
 /// Creates a `UnixListener` bound to a given path, with the label and mode its peers need.
 pub fn unix_listener_from_path(path: &str) -> Result<UnixListener> {
     let _ = fs::remove_file(path);
     let addr = SocketAddrUnix::new(path)?;
-    let socket = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
     bind(&socket, &addr)?;
     listen(&socket, 128)?;
     // Label the socket with the AOSP built-in zygote_socket type so zygote and
@@ -205,60 +140,16 @@ pub fn unix_datagram_sendto(path: &str, buf: &[u8]) -> Result<()> {
     set_socket_create_context(&get_current_attr()?)?;
     let _restore = RestoreSocketContext;
     let addr = SocketAddrUnix::new(path.as_bytes())?;
-    let socket = socket(AddressFamily::UNIX, SocketType::DGRAM, None)?;
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::DGRAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
     connect(&socket, &addr)?;
     sendto(socket, buf, SendFlags::empty(), &addr)?;
     drop(_restore);
     Ok(())
-}
-
-/// Checks if a Unix socket is still alive and connected using non-blocking `poll`.
-pub fn is_socket_alive(stream: &UnixStream) -> bool {
-    let mut pfds = [libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    loop {
-        // A timeout of 0 makes poll return immediately.
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 0) };
-        if ret < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        // If `revents` has any flag other than POLLIN (e.g., POLLHUP, POLLERR), the socket is dead.
-        return pfds[0].revents & !libc::POLLIN == 0;
-    }
-}
-
-/// Blocks until a Unix socket becomes readable, or returns false if it closed/errored.
-pub fn wait_socket_readable(stream: &UnixStream) -> bool {
-    let mut pfds = [libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    loop {
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 1, -1) };
-        if ret < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        let revents = pfds[0].revents;
-        if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            return false;
-        }
-        if (revents & libc::POLLIN) != 0 {
-            return true;
-        }
-        if (revents & libc::POLLHUP) != 0 {
-            return false;
-        }
-    }
 }
 
 // --- FFI for Android System APIs ---

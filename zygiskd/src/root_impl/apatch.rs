@@ -2,6 +2,7 @@
 
 //! Detection and interaction logic for the APatch root solution.
 
+use super::VersionStatus;
 use crate::constants::MIN_APATCH_VERSION;
 use anyhow::{Context, Result};
 use log::debug;
@@ -13,12 +14,6 @@ use std::{
 
 const CONFIG_FILE: &str = "/data/adb/ap/package_config";
 
-/// Represents the detected version status of APatch.
-pub enum Version {
-    Supported,
-    TooOld,
-}
-
 /// Represents a single entry in the APatch configuration file.
 #[derive(Debug)]
 struct PackageInfo {
@@ -28,7 +23,7 @@ struct PackageInfo {
 }
 
 /// Detects if APatch is installed and if its version is supported.
-pub fn detect_version() -> Option<Version> {
+pub(super) fn detect_version() -> Option<VersionStatus> {
     Command::new("apd")
         .arg("-V")
         .stdout(Stdio::piped())
@@ -37,13 +32,7 @@ pub fn detect_version() -> Option<Version> {
         .and_then(|child| child.wait_with_output().ok())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .and_then(|version_str| version_str.split_whitespace().nth(1)?.parse::<i32>().ok())
-        .map(|version| {
-            if version >= MIN_APATCH_VERSION {
-                Version::Supported
-            } else {
-                Version::TooOld
-            }
-        })
+        .map(|version| VersionStatus::from_minimum(version, MIN_APATCH_VERSION))
 }
 
 /// Parses the APatch package configuration file.

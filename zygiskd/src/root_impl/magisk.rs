@@ -2,6 +2,7 @@
 
 //! Detection and interaction logic for the Magisk root solution.
 
+use super::VersionStatus;
 use crate::constants::MIN_MAGISK_VERSION;
 use log::{debug, info};
 use std::os::android::fs::MetadataExt;
@@ -14,12 +15,6 @@ const MAGISK_THIRD_PARTIES: &[(&str, &str)] = &[
     ("alpha", "io.github.vvb2060.magisk"),
     ("kitsune", "io.github.huskydg.magisk"),
 ];
-
-/// Represents the detected version status of Magisk.
-pub enum Version {
-    Supported,
-    TooOld,
-}
 
 /// Lazily detected package name of the installed Magisk variant.
 static MAGISK_VARIANT_PKG: OnceLock<&'static str> = OnceLock::new();
@@ -52,18 +47,14 @@ fn detect_variant() -> &'static str {
 }
 
 /// Detects if Magisk is installed and if its version is supported.
-pub fn detect_version() -> Option<Version> {
+pub(super) fn detect_version() -> Option<VersionStatus> {
     let version_str = run_command("magisk", &["-V"])?;
     let version = version_str.trim().parse::<i32>().ok()?;
 
     // As a side effect of successful version detection, cache the variant.
     MAGISK_VARIANT_PKG.get_or_init(detect_variant);
 
-    if version >= MIN_MAGISK_VERSION {
-        Some(Version::Supported)
-    } else {
-        Some(Version::TooOld)
-    }
+    Some(VersionStatus::from_minimum(version, MIN_MAGISK_VERSION))
 }
 
 /// Checks if a UID has been granted root by querying the Magisk database.
